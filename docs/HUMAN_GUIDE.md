@@ -142,8 +142,11 @@ and nothing is broadcast. Approving works the same way
   signature can authorize token permits and off-chain approvals. Check
   the domain (name, **chainId matches the chain**), the primary type, and
   **every field value**, the way you'd check a spend's destination and
-  amount. Your agent should render it readably; if it doesn't, reject
-  and ask for a better rendering.
+  amount. The queue decodes it under `typed_data` (domain, primary type,
+  every signed field), and `warning` says when it is a token permit: who
+  can take what, and whether the amount is unlimited. **A permit does not
+  count toward your caps.** The warning recognizes common permits, not
+  every possible one, so read the fields too.
 - The executed item returns the signature to your agent — never the key.
   One approval = one signature.
 

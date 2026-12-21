@@ -4080,6 +4080,35 @@ class Daemon:
             return addr
         raise evm.EvmError("message_sign needs address or public_key")
 
+    @staticmethod
+    def _checked_typed_data(chain: str, message: str) -> dict:
+        """The envelope, if the daemon would sign it on this chain: it
+        encodes, signs its own chainId and contract, and names this chain.
+        Raises evm.EvmError. Run at request, on the card and at execution."""
+        try:
+            typed = spellsign.parse_typed_data(message)
+            spellsign.eip712_digest(typed)
+        except ValueError as e:
+            raise evm.EvmError(f"bad typed_data envelope: {e}")
+        got, want = typed["domain"]["chainId"], evm.CHAINS[chain]["chain_id"]
+        if got != want:
+            raise evm.EvmError(
+                f"typed_data domain chainId {got} does not match signing "
+                f"chain {chain} — refusing")
+        return typed
+
+    def _typed_data_card(self, chain: str, message) -> dict:
+        """The decoded signature request for the human: only what is signed."""
+        try:
+            typed = self._checked_typed_data(chain, message)
+        except (evm.EvmError, KeyError) as e:
+            return {"refused": f"{e}; approving this will fail"}
+        return {"warning": spellsign.typed_data_warning(typed),
+                "primary_type": typed["primaryType"],
+                "domain": typed["domain"],
+                "fields": [{"field": path, "type": t, "value": v}
+                           for path, t, v in spellsign.eip712_fields(typed)]}
+
     def _execute_message_sign_evm(self, params: dict) -> dict:
         """Sign an approved message with the daemon's EVM key (off-chain).
 
@@ -4104,29 +4133,8 @@ class Daemon:
         if sign_type == "personal":
             sig65 = spellsign.evm_personal_sign(priv, message)
         else:
-            try:
-                typed = json.loads(message)
-            except (json.JSONDecodeError, TypeError) as e:
-                raise evm.EvmError(
-                    f"typed_data message is not valid JSON: {e}")
-            if not isinstance(typed, dict):
-                raise evm.EvmError(
-                    "typed_data message must be a JSON object")
-            try:
-                domain_chain_id = int((typed.get("domain") or {}).get(
-                    "chainId"))
-            except (TypeError, ValueError):
-                raise evm.EvmError(
-                    "typed_data domain.chainId must be an integer")
-            expected = int(chain.split("-", 1)[1])
-            if domain_chain_id != expected:
-                raise evm.EvmError(
-                    f"typed_data domain chainId {domain_chain_id} does not "
-                    f"match signing chain {chain} — refusing")
-            try:
-                sig65 = spellsign.evm_sign_typed_data(priv, typed)
-            except ValueError as e:
-                raise evm.EvmError(f"bad typed_data envelope: {e}")
+            typed = self._checked_typed_data(chain, message)
+            sig65 = spellsign.evm_sign_typed_data(priv, typed)
         return {"submitted": False, "signature": "0x" + sig65.hex(),
                 "signed_by": who, "sign_type": sign_type,
                 "note": f"signed {sign_type} message as {who[:10]}…"}
@@ -6563,21 +6571,9 @@ class Daemon:
             if not isinstance(message, str) or not message:
                 raise chia.SageError("message must be a non-empty string")
             if sign_type == "typed_data":
-                # Request-time shape check: the message must parse as a JSON
-                # object carrying the EIP-712 envelope keys. Full envelope
-                # validation happens again at execution (eip712_digest is
-                # the second layer).
-                try:
-                    typed = json.loads(message)
-                except (json.JSONDecodeError, TypeError):
-                    raise chia.SageError(
-                        "typed_data message must be a JSON string")
-                if not isinstance(typed, dict) or not all(
-                        k in typed for k in ("types", "primaryType",
-                                            "domain", "message")):
-                    raise chia.SageError(
-                        "typed_data message must be a JSON object with "
-                        "types/primaryType/domain/message")
+                # Refuse now what execution would refuse, before a human
+                # spends an approval on it.
+                self._checked_typed_data(chain, message)
             if addr and pkey:
                 raise chia.SageError(
                     "message_sign takes address OR public_key, not both")
@@ -6588,7 +6584,7 @@ class Daemon:
             if not addr and not pkey:
                 raise chia.SageError(
                     "message_sign needs address or public_key")
-        except chia.SageError as e:
+        except (chia.SageError, evm.EvmError) as e:
             return {"ok": False, "error": str(e)}
         # Chia request-time guards (mainnet flag, seed, fee) — unchanged.
         if chain in chia.NETWORKS:
@@ -7096,7 +7092,12 @@ class Daemon:
                     # asset — the human approves the strike, not just ids.
                     detail["strike_legs"] = p["_strike"]
                 entry.update(detail)
-            if p.get("chain") in evm.CHAINS:
+                if p.get("sign_type") == "typed_data":
+                    card = self._typed_data_card(p.get("chain"),
+                                                 p.get("message"))
+                    entry["typed_data"] = card
+                    entry["warning"] = card.get("warning") or card["refused"]
+            if p.get("chain") in evm.CHAINS and intent != "message_sign":
                 # The most this can cost on top of the amounts above.
                 try:
                     entry["max_network_fee_wei"] = evm.fee_limits(

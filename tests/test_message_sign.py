@@ -211,8 +211,11 @@ def test_rt_sign_type_chain_gating(tmp_path, monkeypatch):
     # EVM accepts personal + typed_data
     r = _req(d, "evm-4663", "hi", "personal")
     assert r["ok"] is True and r["decision"] == "queued"
-    r = _req(d, "evm-46630", td_json, "typed_data")
+    r = _req(d, "evm-4663", td_json, "typed_data")
     assert r["ok"] is True and r["decision"] == "queued"
+    # ... for the chain the envelope names
+    r = _req(d, "evm-46630", td_json, "typed_data")
+    assert r["ok"] is False and "chainId" in r["error"]
     # EVM rejects plain
     assert _req(d, "evm-4663", "hi", "plain")["ok"] is False
     # Chia/Solana accept only plain
@@ -246,7 +249,8 @@ def test_rt_typed_data_message_shape(tmp_path, monkeypatch):
                "typed_data")["ok"] is False
     assert _req(d, "evm-4663", json.dumps({"types": {}, "primaryType": "M",
                                            "domain": {}, "message": {}}),
-               "typed_data")["ok"] is True  # shape ok; envelope validated later
+               "typed_data")["ok"] is False
+    assert d.queue == {}
 
 
 def test_rt_message_sign_still_always_queues(tmp_path, monkeypatch):
