@@ -42,7 +42,8 @@ def test_token_label_on_evm_transfer_is_refused_before_policy(tmp_path,
     # The owner set a token-denominated auto-approve level (as DEX intents
     # invite); 100 tokens at 18 decimals.
     d = _bare_daemon(tmp_path, Policy(
-        auto_approve_below={(EVM_CHAIN, TOKEN): 101 * 10 ** 18}))
+        auto_approve_below={(EVM_CHAIN, TOKEN): 101 * 10 ** 18},
+        daily_velocity_cap={(EVM_CHAIN, TOKEN): 10**40}))
     sent = []
     monkeypatch.setattr(d, "_execute_spend",
                         lambda p: sent.append(p) or {"submitted": True,
@@ -74,7 +75,8 @@ def test_solana_transfer_label_must_be_sol(tmp_path):
     chain = "solana-devnet"
     assert chain in solana_mod.NETWORKS
     d = _bare_daemon(tmp_path, Policy(
-        auto_approve_below={(chain, "USDC"): 10 ** 12}))
+        auto_approve_below={(chain, "USDC"): 10 ** 12},
+        daily_velocity_cap={(chain, "USDC"): 10**40}))
     d._active_solana_chain = lambda: chain
     out = d.rt_request_spend({"chain": chain,
                               "destination": "So1ana" + "1" * 38,

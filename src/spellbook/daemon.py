@@ -44,7 +44,7 @@ from spellbook import version as version_mod
 from spellbook.config import (DEFAULT_FORGE_MAX_QUOTE_DROP_BPS, load_config,
                               load_policy)
 from spellbook.ledger import Ledger
-from spellbook.policy import evaluate
+from spellbook.policy import evaluate, over_cap, policy_key
 from spellbook.seed import header_lines, load_seed
 from spellbook import seedrole
 from spellbook import tokens as token_auth
@@ -639,6 +639,11 @@ class Daemon:
         self.config_dir = config_dir
         self.cfg = load_config(config_dir)
         self.policy = load_policy(config_dir)
+        for chain, asset in sorted(set(self.policy.auto_approve_below)
+                                   - set(self.policy.daily_velocity_cap)):
+            print(f"policy.json: auto_approve_below for {chain}:{asset} is "
+                  "off until it has a daily_velocity_cap; payments queue",
+                  file=sys.stderr)
         self.request_token = token_auth.load_token(os.path.join(config_dir, "request.token"))
         self.approve_token = token_auth.load_token(os.path.join(config_dir, "approve.token"))
         # f-01: secret for daemon-issued message_sign approval refs. Random
@@ -863,8 +868,9 @@ class Daemon:
 
     def spent_last_24h(self, chain: str, asset: str) -> int:
         cutoff = time.time() - VELOCITY_WINDOW_S
+        key = policy_key(chain, asset)
         return sum(a for ts, c, at, a in self.velocity
-                   if c == chain and at == asset and ts >= cutoff)
+                   if ts >= cutoff and policy_key(c, at) == key)
 
     # ------------------------------------------------------------ auth
     def _auth(self, presented_hex: str):
@@ -1138,7 +1144,7 @@ class Daemon:
                   if asset == "native")
         return cap - self.spent_last_24h(chain, "native") - own
 
-    def _execute_spend(self, params: dict, by_human: bool = False) -> dict:
+    def _execute_spend(self, params: dict) -> dict:
         """Run one approved intent; never call a sent payment a failure.
 
         Executors set `_in_flight` when value is handed over and clear it
@@ -1146,13 +1152,11 @@ class Daemon:
         becomes BroadcastUnknown, whatever raised it, so callers count the
         amount toward the caps and tell the human to reconcile.
 
-        by_human: the human approved this very intent. Their approval may
-        exceed the daily cap, so network fees are counted but not refused
-        for it; the per-chain fee limits hold either way.
+        Network fees must fit the daily native cap too, whoever approved.
         """
         self._in_flight = None
         self._fee_spent = 0
-        self._fee_room = None if by_human else self._native_room(params)
+        self._fee_room = self._native_room(params)
         try:
             return self._dispatch_spend(params)
         except (evm.BroadcastUnknown, chia.BroadcastUnknown,
@@ -5042,8 +5046,8 @@ class Daemon:
         do anything the key can do, so value-threshold policy
         auto-approval is the wrong control. The human reviewing purpose
         + chain + constructor args is the control (same precedent as
-        message_sign and dex_lp_remove). A deploy moves no asset, so no
-        velocity leg is recorded.
+        message_sign and dex_lp_remove). Native value sent to the
+        constructor counts toward the caps.
         """
         intent = self._validate_contract_deploy(p)
         return self._run_fund_intent(intent, muse_id, [], "contract_deploy",
@@ -5175,6 +5179,30 @@ class Daemon:
                     f"insufficient XCH balance: have {bal} mojos, need "
                     f"{xch_need}")
 
+    @staticmethod
+    def _by_policy_key(entries: list) -> list:
+        """One entry per policy key, so no split or respelling of an asset
+        is judged in parts."""
+        totals: dict = {}
+        for chain, asset, amount in entries:
+            key = policy_key(chain, asset)
+            totals[key] = totals.get(key, 0) + amount
+        return [(c, a, m) for (c, a), m in totals.items()]
+
+    def _over_caps(self, params: dict) -> str | None:
+        """Why the hard caps forbid this intent right now, or None. An
+        intent whose amounts cannot be read cannot be held to a cap."""
+        try:
+            entries = self._by_policy_key(self._velocity_entries(params))
+        except Exception as e:  # noqa: BLE001 — a stored item of any shape
+            return f"its amounts cannot be read ({type(e).__name__})"
+        for chain, asset, amount in entries:
+            reason = over_cap(self.policy, chain, asset, amount,
+                              self.spent_last_24h(chain, asset))
+            if reason:
+                return f"{chain}:{asset}: {reason}"
+        return None
+
     def _decide_fund_intent(self, entries: list) -> tuple:
         """Policy over each (chain, asset, amount) leg of a fund-moving intent.
 
@@ -5183,7 +5211,7 @@ class Daemon:
         so a configured destination allowlist denies them fail-closed.
         """
         queued_reasons = []
-        for (chain, asset, amount) in entries:
+        for (chain, asset, amount) in self._by_policy_key(entries):
             d = evaluate(self.policy, chain, asset, amount, "",
                          self.spent_last_24h(chain, asset))
             if d.verdict == "denied":
@@ -5238,11 +5266,9 @@ class Daemon:
             # These receive value rather than spend it; the human approval
             # is the control, so nothing counts toward velocity.
             return []
-        if intent == "contract_deploy":
-            # A deploy moves no asset (gas only, like every tx); the human
-            # approval is the control, so nothing counts toward velocity.
-            return []
-        if intent == "contract_call":
+        if intent in ("contract_deploy", "contract_call"):
+            # Native coin sent along leaves the wallet like any payment (a
+            # payable constructor keeps it).
             value = params.get("value_wei", 0)
             return [(chain, "native", value)] if value else []
         fee = params.get("fee_mojos", 0)
@@ -5328,8 +5354,9 @@ class Daemon:
         """
         canon = json.dumps(params, sort_keys=True).encode()
         if force_queue:
-            verdict, reason = ("queued",
-                               "contract action — human approval required")
+            over = self._over_caps(params)
+            verdict, reason = ("denied", over) if over else (
+                "queued", "contract action — human approval required")
         else:
             verdict, reason = self._decide_fund_intent(entries)
         if verdict == "approved" and params.get("intent") in ALWAYS_QUEUE_INTENTS:
@@ -7077,6 +7104,9 @@ class Daemon:
                             p["chain"]))[1]
                 except evm.EvmError as e:
                     entry["warning"] = f"{e}; approving this will fail"
+            blocked = self._over_caps(p)
+            if blocked:
+                entry["policy_block"] = blocked  # approving now is refused
             # Every stored field, whatever the intent: a field this method
             # does not know about still reaches the human.
             entry["details"] = _queue_details(p)
@@ -7090,16 +7120,26 @@ class Daemon:
         qid = p.get("queue_id")
         if qid not in self.queue:
             return {"ok": False, "error": "unknown queue_id"}
-        item = self.queue.pop(qid)
-        self._save_queue()
-        params = item["params"]
+        params = self.queue[qid]["params"]
         canon = json.dumps(params, sort_keys=True).encode()
+        # Other payments may have used the cap since this one was queued.
+        # Nothing was attempted, so the item stays for the human to decide.
+        over = self._over_caps(params)
+        if over:
+            self.ledger.append(muse_id, canon, None, "approval-refused:" + over)
+            return {"ok": False, "queue_id": qid, "still_queued": True,
+                    "error": f"not approved: {over}. Nothing was sent and the "
+                             "request is still queued. Approve it once the "
+                             "24h window clears, or raise the cap in "
+                             "policy.json and restart the daemon"}
+        self.queue.pop(qid)
+        self._save_queue()
         # Same pre-execution intent line as the auto-approve path: the queue
         # item is already popped (one approval = one execution attempt), so
         # the ledger is the crash record for the in-flight window.
         self.ledger.append(muse_id, canon, None, "executing")
         try:
-            ex = self._execute_spend(params, by_human=True)
+            ex = self._execute_spend(params)
         except (evm.BroadcastUnknown, chia.BroadcastUnknown,
                 chia_relay.BroadcastUnknown, solana_mod.BroadcastUnknown) as e:
             ref = (getattr(e, "tx_hash", None) or getattr(e, "signature", None)

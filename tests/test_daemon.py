@@ -47,7 +47,8 @@ def live():
         "per_spend_cap": {"evm-4663:native": 1000},
         "approval_threshold": {"evm-4663:native": 100},
         "auto_approve_below": {"evm-4663:native": 10, "evm-46630:native": 1000},
-        "daily_velocity_cap": {"evm-46630:native": 100},
+        "daily_velocity_cap": {"evm-46630:native": 100,
+                               "evm-4663:native": 10**40},
     }))
     _write(os.path.join(tmp, "ledger.jsonl"), "")
     sock = os.path.join(tmp, "spellbook.sock")
@@ -225,7 +226,8 @@ def test_s4_queue_by_default_no_policy(tmp_path):
     d = evaluate(p, "evm-46630", "native", 1, "0xabc", 0)
     assert d.verdict == "queued"
     # ...but explicit human-configured auto_approve_below lifts the queue.
-    p2 = Policy(auto_approve_below={("chia-testnet", "native"): 100})
+    p2 = Policy(auto_approve_below={("chia-testnet", "native"): 100},
+        daily_velocity_cap={("chia-testnet", "native"): 10**40})
     assert evaluate(p2, "chia-testnet", "native", 50, "txch1abc", 0).verdict == "approved"
     assert evaluate(p2, "chia-testnet", "native", 101, "txch1abc", 0).verdict == "queued"
     assert evaluate(p2, "chia-testnet", "native", 100, "txch1abc", 0).verdict == "approved"
@@ -298,7 +300,8 @@ def _evm_daemon(tmp_path, monkeypatch):
     }
     _write(tmp_path / "spellbook.json", json.dumps(cfg))
     _write(tmp_path / "policy.json", json.dumps(
-        {"auto_approve_below": {"evm-46630:native": 10 ** 18}}))
+        {"auto_approve_below": {"evm-46630:native": 10 ** 18},
+        "daily_velocity_cap": {"evm-46630:native": 10**40}}))
     _write(tmp_path / "request.token", "aa" * 32)
     _write(tmp_path / "approve.token", "bb" * 32)
     _write(tmp_path / "ledger.jsonl", "")

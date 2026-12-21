@@ -110,7 +110,7 @@ import json
 import os
 import re
 
-from spellbook.policy import Policy
+from spellbook.policy import Policy, policy_key
 from spellbook.seedrole import ALLOW_KEY, SEED_ROLES
 
 # Upper bound on fee_mojos for offers and every other Sage intent that takes
@@ -199,23 +199,86 @@ def load_config(config_dir: str) -> dict:
     return cfg
 
 
+_POLICY_AMOUNTS = ("per_spend_cap", "approval_threshold",
+                   "auto_approve_below", "daily_velocity_cap")
+_POLICY_SETTINGS = _POLICY_AMOUNTS + ("destination_allowlist",)
+
+
+def _policy_key(setting: str, text: str) -> tuple:
+    """A "chain:asset" key in the form requests are judged under. A key no
+    request can match is an error: it would be a limit that never applies."""
+    from spellbook import chia, dex, evm, solana
+    chain, sep, asset = text.partition(":")
+    bad = f"policy.json: {setting} key {text!r}: "
+    known = sorted([*evm.CHAINS, *chia.NETWORKS, *solana.NETWORKS])
+    if not sep or not asset or chain not in known:
+        raise ValueError(bad + 'expected "<chain>:<asset>" with a chain of '
+                         + ", ".join(known))
+    key = policy_key(chain, asset)
+    asset = key[1]
+    if chain in evm.CHAINS:
+        ok, want = asset == "native" or (
+            evm.is_address(asset) and dex.dex_asset_key(asset) == asset), \
+            '"native" or a 0x token address'
+    elif chain in solana.NETWORKS:
+        ok, want = asset == "SOL", '"SOL"'
+    else:
+        ok, want = bool(re.fullmatch(
+            r"native|[0-9a-f]{64}|(nft|did|option):.+", asset)), \
+            '"native", a 64-hex CAT id, or nft:/did:/option:<id>'
+    if not ok:
+        raise ValueError(bad + f"the asset must be {want}")
+    return key
+
+
+def _no_duplicates(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        names = [k for k, _ in pairs]
+        twice = sorted({k for k in names if names.count(k) > 1})
+        raise ValueError(f"policy.json: {', '.join(twice)} is set twice")
+    return out
+
+
+def _policy_amount(where: str, v) -> int:
+    if isinstance(v, float) and v.is_integer():
+        v = int(v)  # 1e18 is a whole number of wei
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise ValueError(f"policy.json: {where} must be a whole number in "
+                         f"base units (mojos / wei / lamports), got {v!r}")
+    return v
+
+
 def load_policy(config_dir: str) -> Policy:
+    """policy.json, or an error naming what is wrong with it. A setting the
+    daemon does not understand is a limit the human thinks they have."""
     pol_path = os.path.join(config_dir, "policy.json")
     _must_600(pol_path)
     with open(pol_path) as f:
-        raw = json.load(f)
-    allow = {}
-    for k, v in raw.get("destination_allowlist", {}).items():
-        chain, asset = k.split(":", 1)
-        allow[(chain, asset)] = set(v)
-
-    def keyed(d):
-        return {(k.split(":", 1)[0], k.split(":", 1)[1]): v for k, v in d.items()}
-
-    return Policy(
-        per_spend_cap=keyed(raw.get("per_spend_cap", {})),
-        approval_threshold=keyed(raw.get("approval_threshold", {})),
-        auto_approve_below=keyed(raw.get("auto_approve_below", {})),
-        daily_velocity_cap=keyed(raw.get("daily_velocity_cap", {})),
-        destination_allowlist=allow,
-    )
+        raw = json.load(f, object_pairs_hook=_no_duplicates)
+    if not isinstance(raw, dict):
+        raise ValueError("policy.json must be an object")
+    unknown = sorted(set(raw) - set(_POLICY_SETTINGS))
+    if unknown:
+        raise ValueError(f"policy.json: unknown setting {', '.join(unknown)} "
+                         f"(known: {', '.join(_POLICY_SETTINGS)})")
+    out = {}
+    for name in _POLICY_SETTINGS:
+        section = raw.get(name, {})
+        if not isinstance(section, dict):
+            raise ValueError(f"policy.json: {name} must be an object")
+        parsed = out[name] = {}
+        for k, v in section.items():
+            key = _policy_key(name, k)
+            if key in parsed:
+                raise ValueError(f"policy.json: {name} sets "
+                                 f"{key[0]}:{key[1]} twice")
+            if name == "destination_allowlist":
+                if not isinstance(v, list) or not all(
+                        isinstance(a, str) and a for a in v):
+                    raise ValueError(f"policy.json: {name} {k!r} must be a "
+                                     "list of addresses")
+                parsed[key] = set(v)
+            else:
+                parsed[key] = _policy_amount(f"{name} {k!r}", v)
+    return Policy(**out)

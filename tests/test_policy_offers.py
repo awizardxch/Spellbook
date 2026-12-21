@@ -136,6 +136,7 @@ def test_rt_offer_make_rejects_split_legs_before_any_policy(tmp_path,
                                                             monkeypatch):
     d = _bare_daemon(tmp_path, Policy(
         auto_approve_below={(CHAIN, "native"): 1_000_000},
+        daily_velocity_cap={(CHAIN, "native"): 10**40},
         per_spend_cap={(CHAIN, "native"): 1_000_000}))
     monkeypatch.setattr(d, "_chia_sage_rpc", lambda chain: (
         _ for _ in ()).throw(AssertionError("Sage reached")))
@@ -176,7 +177,8 @@ def test_offer_entries_merge_and_include_the_fee(tmp_path):
 def test_fee_counts_against_the_native_cap(tmp_path):
     d = _bare_daemon(tmp_path, Policy(
         per_spend_cap={(CHAIN, "native"): 1_000_000},
-        auto_approve_below={(CHAIN, "native"): 1_000_000}))
+        auto_approve_below={(CHAIN, "native"): 1_000_000},
+        daily_velocity_cap={(CHAIN, "native"): 10**40}))
     make = {"intent": "offer_make", "chain": CHAIN, "fee_mojos": 200_000,
             "offered": [{"asset": "native", "amount_mojos": 900_000}]}
     assert d._decide_fund_intent(d._velocity_entries(make))[0] == "denied"
@@ -217,7 +219,8 @@ def test_relay_offer_make_judges_the_fee_with_the_offered_xch(tmp_path,
     entry policy judges, exactly as velocity later records it."""
     d = _bare_daemon(tmp_path, Policy(
         per_spend_cap={(CHAIN, "native"): 1_000_000},
-        auto_approve_below={(CHAIN, "native"): 1_000_000}))
+        auto_approve_below={(CHAIN, "native"): 1_000_000},
+        daily_velocity_cap={(CHAIN, "native"): 10**40}))
     monkeypatch.setattr(d, "_offer_native_route", lambda chain: True)
     monkeypatch.setattr(d, "_native_relay_coins", lambda chain: (
         None, None, None, [{"amount_mojos": 10 ** 12}], {}, []))
@@ -258,7 +261,8 @@ class _TakeRpc:
 def _take_daemon(tmp_path, monkeypatch, royalty):
     d = _bare_daemon(tmp_path, Policy(
         per_spend_cap={(CHAIN, "native"): 1_000_000},
-        auto_approve_below={(CHAIN, "native"): 1_000_000}))
+        auto_approve_below={(CHAIN, "native"): 1_000_000},
+        daily_velocity_cap={(CHAIN, "native"): 10**40}))
     summary = {"maker": [_sage_leg(NFT, 1, kind="nft", nft_royalty={
                    "royalty_address": "txch1royalty",
                    "royalty_basis_points": 5000})],

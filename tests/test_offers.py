@@ -382,7 +382,8 @@ def test_offer_make_auto_approved_executes(tmp_path, monkeypatch):
     from spellbook.policy import Policy
     d.policy = Policy(
         auto_approve_below={("chia-testnet", "native"): 5_000_000,
-                            ("chia-testnet", CAT): 5_000_000})
+                            ("chia-testnet", CAT): 5_000_000},
+        daily_velocity_cap={("chia-testnet", "native"): 10**40, ("chia-testnet", CAT): 10**40})
     resp = d.rt_offer_make(_make_params(), "muse_test")
     assert resp["ok"] is True and resp["decision"] == "approved"
     assert resp["offer_id"] == "oid1"
@@ -472,7 +473,8 @@ def test_offer_cancel_always_queues(tmp_path, monkeypatch):
     # even with a permissive policy, cancel queues for a human
     d.policy = Policy(
         auto_approve_below={("chia-testnet", "native"): 10 ** 12,
-                            ("chia-testnet", CAT): 10 ** 12})
+                            ("chia-testnet", CAT): 10 ** 12},
+        daily_velocity_cap={("chia-testnet", "native"): 10**40, ("chia-testnet", CAT): 10**40})
     fake.records["oid9"] = {"offer_id": "oid9", "status": "pending",
                             "summary": fake._summary_for(
                                 [("native", 2_000_000)], [("native", 1)]),

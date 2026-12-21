@@ -44,8 +44,8 @@ def _daemon(tmp_path, monkeypatch, cap=None, entry=None, **rpc):
                                          "rpc_url": "http://x"},
                                         **(entry or {}))}}}
     policy = {"auto_approve_below": {f"{EVM}:native": 10 ** 18}}
-    if cap is not None:
-        policy["daily_velocity_cap"] = {f"{EVM}:native": cap}
+    policy["daily_velocity_cap"] = {
+        f"{EVM}:native": 10 ** 40 if cap is None else cap}
     for name, data in (("seed.key", "42" * 32),
                        ("spellbook.json", json.dumps(cfg)),
                        ("policy.json", json.dumps(policy)),
@@ -115,6 +115,15 @@ def test_fees_cannot_drain_past_the_daily_cap(tmp_path, monkeypatch):
     out = [d.rt_request_spend(PAY, "m")["decision"] for _ in range(5)]
     assert rpc.sent == 2 and out[:2] == ["approved"] * 2
     assert _spent(d) <= 3 * FEE
+
+
+def test_a_human_approval_does_not_lift_the_cap_for_fees(
+        tmp_path, monkeypatch):
+    d, rpc = _daemon(tmp_path, monkeypatch, cap=FEE)  # no room for the 1 wei
+    d.queue["1"] = {"params": PAY, "muse_id": "m", "queued_at": 0}
+    out = d.rt_queue_approve({"queue_id": "1"}, "h")
+    assert out["ok"] is False and "daily native cap" in out["error"]
+    assert rpc.sent == 0 and _spent(d) == 0
 
 
 def test_fee_limit_covers_the_whole_intent(tmp_path, monkeypatch):

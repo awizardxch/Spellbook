@@ -351,7 +351,8 @@ def test_fee_capped_by_the_forge_cap_not_the_offer_cap(forge_daemon):
 def test_always_queued_even_under_auto_approve(forge_daemon):
     d, fake, router = forge_daemon
     d.policy = Policy(auto_approve_below={("chia-testnet", "native"): 10**15,
-                                          ("chia-testnet", CAT): 10**15})
+                                          ("chia-testnet", CAT): 10**15},
+        daily_velocity_cap={("chia-testnet", "native"): 10**40, ("chia-testnet", CAT): 10**40})
     qid = _queued(d, router)
     assert fake.made == []
     item = next(q for q in d._decoded_queue() if q["queue_id"] == qid)
