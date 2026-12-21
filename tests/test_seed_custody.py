@@ -169,9 +169,14 @@ def test_ceremony_script_prints_links_and_mints_no_private_key(tmp_path, home):
     assert r.returncode != 0 and "BEGIN" not in r.stdout + r.stderr
 
 
+def _pub_der(key):
+    return key.publickey().export_key(format="DER")
+
+
 def test_adopt_moves_the_agent_copy_and_overwrites_it(tmp_path, home):
-    p, *_ = _prefix(tmp_path)
+    p, env_path, *_ = _prefix(tmp_path)
     legacy, pub, key = _legacy_key(home)
+    _seal(env_path, pub, os.urandom(64))
     original = open(legacy, "rb").read()
     # A second name for the same inode shows the overwrite in place.
     witness = str(tmp_path / "witness")
@@ -180,11 +185,78 @@ def test_adopt_moves_the_agent_copy_and_overwrites_it(tmp_path, home):
     assert res["unlinked"] and res["overwritten"]
     assert not os.path.lexists(legacy)
     assert open(witness, "rb").read() != original
-    moved = custody.read_private_key(custody.ceremony_key_path(p), os.geteuid())
-    assert moved.publickey().export_key(format="DER") == \
-        key.publickey().export_key(format="DER")
-    st = os.stat(custody.ceremony_key_path(p))
+    moved = custody.read_private_key(res["moved_to"], os.geteuid())
+    assert _pub_der(moved) == _pub_der(key)
+    st = os.stat(res["moved_to"])
     assert stat.S_IMODE(st.st_mode) == 0o600 and st.st_uid == os.geteuid()
+    # The agent may hold a copy, so the daemon's own key is a new one.
+    own = custody.read_private_key(custody.ceremony_key_path(p), os.geteuid())
+    assert _pub_der(own) != _pub_der(key)
+    assert custody.public_key_info(p)["public_key_b64"] == \
+        base64.b64encode(_pub_der(own)).decode()
+
+
+@pytest.mark.parametrize("envelope", ["none", "other key"])
+def test_a_key_that_opens_no_live_envelope_is_never_adopted(
+        tmp_path, home, envelope):
+    """An agent plants a key before an upgrade: it is refused, and what the
+    human compares and what gets published is the daemon's own key."""
+    p, env_path, *_ = _prefix(tmp_path)
+    planted, pub, _ = _legacy_key(home)
+    if envelope == "other key":
+        from Crypto.PublicKey import RSA
+        other = RSA.generate(2048)
+        _seal(env_path, base64.b64encode(_pub_der(other)).decode(),
+              os.urandom(64))
+    with pytest.raises(custody.CustodyError):
+        custody.adopt_ceremony_key(p, planted)
+    assert os.path.exists(planted)
+    assert not custody.retired_key_paths(p)
+    assert custody.generate_ceremony_key(p)["public_key_b64"] != pub
+
+
+def test_a_key_an_earlier_version_adopted_is_replaced(tmp_path, home):
+    p, env_path, *_ = _prefix(tmp_path)
+    _, pub, key = _legacy_key(home)
+    seed = os.urandom(64)
+    _seal(env_path, pub, seed)
+    # The state 0.3.3 leaves behind: the agent's key as the daemon's own.
+    custody._ensure_private_dir(p)
+    custody._write_exclusive(custody.ceremony_key_path(p),
+                             key.export_key(format="PEM", pkcs=8), 0o600, p)
+    custody._write_public(p, key)
+    custody._write_meta(p, "adopted")
+    info = custody.generate_ceremony_key(p)
+    assert info["created"] and info["public_key_b64"] != pub
+    d = Daemon(p)
+    assert d.std_seed == seed  # the live envelope still opens
+    assert d.custody_info["key_origin"] == "adopted"
+    assert d.backup_status()["state"] == "legacy"
+    again = custody.generate_ceremony_key(p)
+    assert not again["created"]
+    assert again["fingerprint"] == info["fingerprint"]
+
+
+def test_rotation_refreshes_the_published_key(tmp_path, home, monkeypatch):
+    from Crypto.PublicKey import RSA
+    pub_dir = tmp_path / "share"
+    pub_dir.mkdir()
+    dest = str(pub_dir / "ceremony.pub.pem")
+    p, *_ = _prefix(tmp_path, extra={"ceremony_pub_path": dest})
+    custody.generate_ceremony_key(p)
+    assert custody.publish_public_key(p, dest) is None  # not root
+    monkeypatch.setattr(custody, "_geteuid", lambda: 0)
+    monkeypatch.setattr(custody, "_chown_like_prefix", lambda *a: None)
+    assert custody.publish_public_key(p, dest) == dest
+    first = open(dest, "rb").read()
+    info = custody.generate_ceremony_key(p, rotate=True)
+    assert custody.publish_public_key(p, dest) == dest
+    now = open(dest, "rb").read()
+    assert now != first
+    assert base64.b64encode(RSA.import_key(now).export_key(
+        format="DER")).decode() == info["public_key_b64"]
+    # Another prefix never replaces the live install's published key.
+    assert custody.publish_public_key(p, str(pub_dir / "other.pem")) is None
 
 
 def test_adopt_refuses_a_destination_in_agent_reach(tmp_path, home):

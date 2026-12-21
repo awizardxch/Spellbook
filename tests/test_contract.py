@@ -233,6 +233,7 @@ class _FakeRpc:
 
     def send_raw_tx(self, raw):
         self.sent.append(raw)
+        type(self).last_raw = raw
         return "0x" + "ab" * 32
 
     def receipt(self, tx_hash):
@@ -251,6 +252,12 @@ class _FakeRpc:
     def _expected_deploy_addr(self):
         from spellbook import evm as evm_mod
         return evm_mod.contract_address_from_deploy(type(self).sender, 7)
+
+
+def _local_hash():
+    """The hash of the bytes that were sent, not what the node answered."""
+    raw = _FakeRpc.last_raw
+    return "0x" + evm.keccak256(bytes.fromhex(raw.removeprefix("0x"))).hex()
 
 
 def _deploy_params(**over):
@@ -441,7 +448,7 @@ def test_deploy_executes_on_approval(tmp_path, monkeypatch):
     qid = r["queue_id"]
     out = d.rt_queue_approve({"queue_id": qid}, "human")
     assert out["ok"] is True
-    assert out["tx_hash"] == "0x" + "ab" * 32
+    assert out["tx_hash"] == _local_hash()
     _, sender = d._evm_key("evm-46630")
     assert out["contract_address"] == \
         evm.contract_address_from_deploy(sender, 7)
@@ -458,7 +465,7 @@ def test_call_executes_on_approval_and_records_velocity(tmp_path, monkeypatch):
     r = d.rt_contract_call(_call_params(), "muse_test")
     out = d.rt_queue_approve({"queue_id": r["queue_id"]}, "human")
     assert out["ok"] is True
-    assert out["tx_hash"] == "0x" + "ab" * 32
+    assert out["tx_hash"] == _local_hash()
     assert out["block"] == 0x64
     assert out["logs"] == [{"topics": ["0x" + "cc" * 32]}]
     # The value leg counts toward velocity.
@@ -507,7 +514,8 @@ def test_deploy_refuses_mainnet_without_flag(tmp_path, monkeypatch):
 
 def test_deploy_receipt_address_mismatch_refuses(tmp_path, monkeypatch):
     """A receipt whose contractAddress does not match CREATE(sender, nonce)
-    is refused — the daemon never reports an unverified address."""
+    is never reported as the address. The deploy itself was mined, so the
+    outcome is unknown, not a failure that invites a second deploy."""
 
     class _LyingRpc(_FakeRpc):
         def receipt(self, tx_hash):
@@ -518,8 +526,9 @@ def test_deploy_receipt_address_mismatch_refuses(tmp_path, monkeypatch):
     d = _daemon(tmp_path, monkeypatch, rpc_cls=_LyingRpc)
     r = d.rt_contract_deploy(_deploy_params(), "muse_test")
     out = d.rt_queue_approve({"queue_id": r["queue_id"]}, "human")
-    assert out["ok"] is False
-    assert "contractAddress" in out["error"]
+    assert out["decision"] == "approved-submit-unknown"
+    assert "contractAddress" in out["note"]
+    assert "contract_address" not in out
 
 
 # ------------------------------------------------------------ client + CLI

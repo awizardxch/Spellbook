@@ -52,7 +52,9 @@ import base64
 import hashlib
 import hmac
 import json
+import socket
 import time
+import urllib.error
 import urllib.request
 
 from solders.hash import Hash
@@ -105,10 +107,22 @@ class SolanaError(Exception):
     """Any Solana layer failure. Never carries key material."""
 
 
+class RpcNotReached(SolanaError):
+    """The connection was never made, so the request was never sent."""
+
+
+class RpcErrorReply(SolanaError):
+    """The node answered the request with a JSON-RPC error."""
+
+
+class TxFailed(SolanaError):
+    """The tx landed and failed on-chain: no lamports were transferred."""
+
+
 class BroadcastUnknown(SolanaError):
-    """The signed tx was accepted by the node (a signature exists) but no
-    confirmation arrived within the wait window — the spend left the
-    machine and its fate is UNKNOWN. Callers must NOT retry blindly
+    """The signed tx was handed to the node, or may have been, and nothing
+    confirms its outcome — treat the spend as having left the machine: its
+    fate is UNKNOWN. Callers must NOT retry blindly
     (that would double-spend); they ledger the signature as unresolved
     and let a human reconcile before any re-request."""
 
@@ -325,9 +339,12 @@ class SolanaRpc:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 resp = json.load(r)
         except Exception as e:
-            raise SolanaError(f"RPC unreachable ({method}): {e}")
+            refused = isinstance(e, urllib.error.URLError) and isinstance(
+                e.reason, (ConnectionRefusedError, socket.gaierror))
+            raise (RpcNotReached if refused else SolanaError)(
+                f"RPC unreachable ({method}): {e}") from e
         if "error" in resp:
-            raise SolanaError(f"RPC error ({method}): {resp['error']}")
+            raise RpcErrorReply(f"RPC error ({method}): {resp['error']}")
         return resp.get("result")
 
     # -- network guard (mirrors evm.py's chain_id check) -------------------
@@ -397,18 +414,21 @@ class SolanaRpc:
                        poll: float = 2.0) -> dict:
         """Poll getSignatureStatuses until confirmed/finalized or timeout.
 
-        Returns the status dict. A status with err set raises SolanaError
+        Returns the status dict. A status with err set raises TxFailed
         (the tx definitively FAILED — not unknown). On timeout raises
         BroadcastUnknown: the tx left the machine, its fate is unknown —
         do not retry blindly.
         """
         deadline = time.time() + timeout
         while time.time() < deadline:
-            statuses = self.get_signature_statuses([signature])
+            try:
+                statuses = self.get_signature_statuses([signature])
+            except SolanaError:
+                statuses = None  # one lost answer says nothing about the tx
             st = statuses[0] if statuses else None
             if st is not None:
                 if st.get("err") is not None:
-                    raise SolanaError(
+                    raise TxFailed(
                         f"tx {signature} failed on-chain: {st['err']!r}")
                 if st.get("confirmationStatus") in ("confirmed", "finalized"):
                     return st
@@ -418,6 +438,46 @@ class SolanaRpc:
             f"tx {signature} submitted but not confirmed within {timeout}s "
             "— confirmation UNKNOWN. Do not re-request blindly; reconcile "
             "the signature on-chain first.")
+
+
+# Preflight answers that mean the tx was never forwarded. "already been
+# processed" is the one simulation failure that means the opposite.
+_REJECTED = ("simulation failed", "blockhash not found",
+             "signature verification fail")
+
+
+def send_and_wait(rpc, built: dict) -> tuple:
+    """Broadcast a signed transfer and wait for confirmation.
+
+    Returns (signature, status). The signature is the one computed locally.
+    Same rule as evm.send_and_wait: once the send starts, only an answer
+    that proves the tx was not taken (or failed on-chain) is a plain
+    failure; everything else is BroadcastUnknown.
+    """
+    sig = built["signature"]
+
+    def unknown(why):
+        return BroadcastUnknown(
+            sig, f"tx {sig} may have been broadcast ({why}) — confirmation "
+            "UNKNOWN. Do not re-request blindly; reconcile the signature "
+            "on-chain first.")
+    try:
+        rpc.send_transaction(built["raw_b64"])
+    except RpcNotReached:
+        raise
+    except Exception as e:
+        text = str(e).lower()
+        if (isinstance(e, RpcErrorReply)
+                and "already been processed" not in text
+                and any(s in text for s in _REJECTED)):
+            raise
+        raise unknown(e) from e
+    try:
+        return sig, rpc.wait_signature(sig)
+    except (BroadcastUnknown, TxFailed):
+        raise
+    except Exception as e:
+        raise unknown(f"unreadable status: {e!r}") from e
 
 
 # ---------------------------------------------------------------------------

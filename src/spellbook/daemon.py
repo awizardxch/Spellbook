@@ -579,6 +579,19 @@ def _refuse_if_locked(seed_path: str, std_seed_path: str | None):
             "re-install over a locked wallet.")
 
 
+# Too long to read on a card, and useless to a human in full.
+_QUEUE_BLOBS = ("bytecode", "offer")
+
+
+def _queue_details(params: dict) -> dict:
+    """Every field of a queued intent, for the human. Nothing is dropped:
+    the two opaque blobs are named by length and sha256 instead."""
+    return {k: ({"length": len(v),
+                 "sha256_of_text": hashlib.sha256(v.encode()).hexdigest()}
+                if k in _QUEUE_BLOBS and isinstance(v, str) else v)
+            for k, v in params.items()}
+
+
 class Daemon:
     def __init__(self, config_dir):
         self.config_dir = config_dir
@@ -1050,12 +1063,58 @@ class Daemon:
             raise solana_mod.SolanaError(
                 "signed tx intent mismatch — approved intent violated, "
                 "refusing to broadcast")
-        sig = rpc.send_transaction(built["raw_b64"])
-        st = rpc.wait_signature(sig)
+        prev, self._in_flight = self._in_flight, built["signature"]
+        try:
+            sig, st = solana_mod.send_and_wait(rpc, built)
+        except solana_mod.BroadcastUnknown:
+            raise
+        except solana_mod.SolanaError:
+            self._in_flight = prev  # proven not taken, or failed on-chain
+            raise
         return {"submitted": True, "tx_hash": sig,
                 "slot": st.get("slot"), "from": built["from"]}
 
+    # Reference of the transaction handed over during the current execution
+    # ("" when it has none yet), or None while nothing has left the machine.
+    # Requests are served one at a time, so one slot is enough.
+    _in_flight = None
+
     def _execute_spend(self, params: dict) -> dict:
+        """Run one approved intent; never call a sent payment a failure.
+
+        Executors set `_in_flight` when value is handed over and clear it
+        only on proof that it did not move. Any other error after that point
+        becomes BroadcastUnknown, whatever raised it, so callers count the
+        amount toward the caps and tell the human to reconcile.
+        """
+        self._in_flight = None
+        try:
+            return self._dispatch_spend(params)
+        except (evm.BroadcastUnknown, chia.BroadcastUnknown,
+                chia_relay.BroadcastUnknown, solana_mod.BroadcastUnknown):
+            raise
+        except Exception as e:
+            if self._in_flight is None:
+                raise
+            raise chia.BroadcastUnknown(
+                self._in_flight,
+                f"error after the transaction was handed over: {e} — it may "
+                "have landed; reconcile on-chain before re-requesting") from e
+        finally:
+            self._in_flight = None
+
+    def _evm_broadcast(self, rpc, signed: dict) -> tuple:
+        """evm.send_and_wait, with the in-flight record kept in step."""
+        prev, self._in_flight = self._in_flight, signed["tx_hash"]
+        try:
+            return evm.send_and_wait(rpc, signed)
+        except evm.BroadcastUnknown:
+            raise
+        except evm.EvmError:
+            self._in_flight = prev  # proven not taken, or reverted
+            raise
+
+    def _dispatch_spend(self, params: dict) -> dict:
         """Build, sign, and broadcast an approved transfer (SPEC §10).
 
         Returns {"submitted": True, "tx_hash": ..., "block": ...} on success,
@@ -1150,12 +1209,9 @@ class Daemon:
                 raise evm.EvmError(
                     f"signed tx {name} mismatch ({got!r} != {want!r}) — "
                     "approved intent violated, refusing to broadcast")
-        tx_hash = rpc.send_raw_tx(signed["raw_hex"])
-        rcpt = rpc.wait_receipt(tx_hash)
-        if int(rcpt.get("status", "0x0"), 16) != 1:
-            raise evm.EvmError(f"tx {tx_hash} reverted on-chain")
+        tx_hash, _, block = self._evm_broadcast(rpc, signed)
         return {"submitted": True, "tx_hash": tx_hash,
-                "block": int(rcpt.get("blockNumber", "0x0"), 16), "from": sender}
+                "block": block, "from": sender}
 
     # ------------------------------------------------------------ DEX execution
     def _evm_dex_guards(self, params: dict):
@@ -1208,11 +1264,11 @@ class Daemon:
                 raise evm.EvmError(
                     f"{what}: signed tx {name} mismatch — approved intent "
                     "violated, refusing to broadcast")
-        tx_hash = rpc.send_raw_tx(signed["raw_hex"])
-        rcpt = rpc.wait_receipt(tx_hash)
-        if int(rcpt.get("status", "0x0"), 16) != 1:
-            raise evm.EvmError(f"{what} tx {tx_hash} reverted on-chain")
-        return tx_hash, nonce + 1, int(rcpt.get("blockNumber", "0x0"), 16)
+        try:
+            tx_hash, _, block = self._evm_broadcast(rpc, signed)
+        except evm.TxReverted as e:
+            raise evm.TxReverted(f"{what} {e}") from e
+        return tx_hash, nonce + 1, block
 
     def _evm_ensure_allowance(self, rpc, priv: bytes, chain_id: int,
                               sender: str, nonce: int, token: str,
@@ -1229,9 +1285,11 @@ class Daemon:
         if dex_mod.decode_allowance(raw) >= amount_wei:
             return None, nonce
         data = dex_mod.build_approve_calldata(spender, amount_wei)
+        prev = self._in_flight
         tx_hash, next_nonce, _block = self._evm_send_call(
             rpc, priv, chain_id, sender, nonce, token, 0, data,
             gas_price_wei, "approve")
+        self._in_flight = prev  # confirmed, and an approval moves no value
         return tx_hash, next_nonce
 
     def _execute_evm_swap(self, params: dict) -> dict:
@@ -1567,9 +1625,11 @@ class Daemon:
             return None, nonce
         data = dex_mod.build_permit2_approve_calldata(
             token, spender, amount_wei, expiration)
+        prev = self._in_flight
         tx_hash, next_nonce, _block = self._evm_send_call(
             rpc, priv, chain_id, sender, nonce, permit2, 0, data,
             gas_price_wei, "permit2_approve")
+        self._in_flight = prev  # confirmed, and an approval moves no value
         return tx_hash, next_nonce
 
     def _evm_assert_position_owner(self, rpc, nft_contract: str,
@@ -1779,10 +1839,10 @@ class Daemon:
                     f"deploy: signed tx {name} mismatch ({got!r} != "
                     f"{want!r}) — approved intent violated, refusing to "
                     "broadcast")
-        tx_hash = rpc.send_raw_tx(signed["raw_hex"])
-        rcpt = rpc.wait_receipt(tx_hash)
-        if int(rcpt.get("status", "0x0"), 16) != 1:
-            raise evm.EvmError(f"deploy tx {tx_hash} reverted on-chain")
+        try:
+            tx_hash, rcpt, block = self._evm_broadcast(rpc, signed)
+        except evm.TxReverted as e:
+            raise evm.TxReverted(f"deploy {e}") from e
         contract_address = rcpt.get("contractAddress")
         expected = evm.contract_address_from_deploy(sender, nonce)
         if not contract_address or contract_address.lower() != expected.lower():
@@ -1791,7 +1851,7 @@ class Daemon:
                 f"not match the CREATE address {expected} — refusing to "
                 "report an unverified address")
         return {"submitted": True, "tx_hash": tx_hash,
-                "block": int(rcpt.get("blockNumber", "0x0"), 16),
+                "block": block,
                 "contract_address": contract_address, "from": sender}
 
     def _execute_contract_call(self, params: dict) -> dict:
@@ -1816,7 +1876,10 @@ class Daemon:
             params["contract"], value_wei, data_hex, gas_price,
             f"contract_call:{params.get('method', '?')}",
             gas_limit=params.get("gas_limit"))
-        rcpt = rpc.receipt(tx_hash)
+        try:
+            rcpt = rpc.receipt(tx_hash)
+        except evm.EvmError:
+            rcpt = None  # the call succeeded; only its logs are missing
         logs = rcpt.get("logs", []) if isinstance(rcpt, dict) else []
         return {"submitted": True, "tx_hash": tx_hash, "block": block,
                 "logs": logs, "from": sender}
@@ -2438,66 +2501,18 @@ class Daemon:
                 "multi-coin selection not yet supported via relay — "
                 "fund a single coin covering the amount")
 
-        bundle_hex = chia_sign.build_spend_bundle(spends).hex()
-        res = rpc.broadcast(bundle_hex, network)
-        # The relay returns mempool status as an int (1=SUCCESS, 2=PENDING,
-        # 3=FAILED) plus a status_name string.  Check the name — comparing
-        # the int to "FAILED" would never match and a failed broadcast
-        # would be recorded as submitted.
-        status = res.get("status", "")
-        status_name = res.get("status_name", "")
-        if status_name == "FAILED" or status == 3:
-            raise chia_relay.RelayError(
-                f"relay broadcast FAILED: {res.get('error', res)!r}")
-        # Fail closed on bundle-identity mismatch. The bundle's txid is
-        # deterministically sha256 of its serialized bytes — we compute it
-        # locally and require BOTH the relay's expected_txid (sha256 of the
-        # bytes the relay received) and the peer mempool ack txid to equal
-        # it. A missing expected_txid/txid is a contract violation and a
-        # refusal (RelayError — nothing is recorded, no velocity consumed).
-        # A MISMATCH is different: the bundle left the machine but the
-        # pipeline saw different bytes than the ones we signed, so the
-        # spend's fate is UNKNOWN. Per Speechless (2026-09-21) a mismatch is
-        # never safe-to-retry — raise BroadcastUnknown so the daemon's
-        # unknown-spend path ledgers approved-submit-unknown and consumes
-        # velocity fail-closed (assume it lands; a cap that undercounts is
-        # a broken cap). The human reconciles the txid on-chain before any
-        # re-request; a blind retry could double-spend.
-        local_txid = hashlib.sha256(bytes.fromhex(bundle_hex)).hexdigest()
-        expected_txid = res.get("expected_txid")
-        if not expected_txid:
-            raise chia_relay.RelayError(
-                "relay broadcast returned no expected_txid — refusing "
-                "(contract violation; bundle identity unverified)")
-        if expected_txid != local_txid:
-            raise chia_relay.BroadcastUnknown(
-                local_txid,
-                f"relay expected_txid {expected_txid!r} != locally computed "
-                f"bundle txid {local_txid[:16]}… — fate unknown, do not retry")
-        txid = res.get("txid")
-        if not txid:
-            raise chia_relay.RelayError(
-                "relay broadcast returned no txid — refusing "
-                "(contract violation; bundle identity unverified)")
-        if txid != local_txid:
-            raise chia_relay.BroadcastUnknown(
-                local_txid,
-                f"relay peer-ack txid {txid!r} != locally computed "
-                f"bundle txid {local_txid[:16]}… — fate unknown, do not retry")
-        # txid here is the mempool ack; the stable ledger reference is the
+        # Coin ids are computed from the coins we signed, before anything is
+        # sent — never read from the relay's answer.
+        spent = selected[0]
+        spent_id = chia_sign.coin_id(
+            bytes.fromhex(spent["parent_coin_info"]),
+            bytes.fromhex(spent["puzzle_hash"]), int(spent["amount_mojos"]))
+        coin_id = chia_sign.coin_id(spent_id, dest_ph, amount).hex()
+        res = self._relay_submit(
+            rpc, chia_sign.build_spend_bundle(spends), network)
+        status_name = res.get("status_name") or res.get("status", "")
+        # tx_hash is the mempool ack; the stable ledger reference is the
         # created coin id (first CREATE_COIN output).
-        coin_id = None
-        spent_coin_id = selected[0]["coin_id"]
-        for c in selected[:1]:
-            # Recompute the expected created coin id for the destination
-            # output: sha256(parent || puzzle_hash || amount), where the
-            # parent is the SPENT coin's own id (c["coin_id"]) — not the
-            # spent coin's parent_coin_info.
-            cid = chia_sign.coin_id(
-                bytes.fromhex(c["coin_id"]),
-                dest_ph, amount)
-            coin_id = cid.hex()
-            break
         # "from" is the bech32m address of our change/index-0 puzzle hash
         # (txch1… on testnet11, xch1… on mainnet) — not raw puzzle-hash hex.
         hrp = prefix[:-1] if prefix.endswith("1") else prefix
@@ -2505,13 +2520,14 @@ class Daemon:
             bytes.fromhex(puzzle_hashes[0]), hrp)
         out = {"submitted": True, "tx_hash": res.get("txid"),
                "coin_id": coin_id, "from": from_addr,
-               "mempool_status": status_name or status}
+               "mempool_status": status_name}
         # Opt-in on-chain confirmation (chia.confirm_spends): poll the
         # spent coin until spent_height is set. Default off — the mempool
         # ack above is the recorded result; confirmation is a stronger
         # claim that blocks up to the relay timeout.
         if self.chia_cfg.get("confirm_spends"):
-            conf = chia_relay.wait_for_confirmation(rpc, spent_coin_id)
+            conf = chia_relay.wait_for_confirmation(
+                rpc, spent_id.hex(), network=network)
             out["confirmed_height"] = conf.get("spent_height")
         return out
 
@@ -2588,6 +2604,7 @@ class Daemon:
         t0 = time.time()
         rpc.send_cat(asset_id, dest, amount, fee,
                      memos=[str(params.get("purpose", ""))[:64]])
+        self._in_flight = ""  # submitted; its coin id is not known yet
         # The approved intent, re-checked against the on-wallet transaction
         # record: destination, amount, AND asset id must all match.
         tx = chia.wait_for_outgoing(rpc, dest, amount, t0,
@@ -2636,6 +2653,7 @@ class Daemon:
                 f"need {fee}")
         t0 = time.time()
         rpc.transfer_nfts([nft_ref], dest, fee)
+        self._in_flight = ""  # submitted; its coin id is not known yet
         tx = chia.wait_for_nft_transfer(rpc, nft_ref, dest, t0,
                                         timeout_s=self._sage_wait_timeout_s())
         coin_id = None
@@ -2676,7 +2694,8 @@ class Daemon:
             fee_mojos=fee,
             receive_address=params.get("receive_address"),
             expires_at_second=params.get("expires_at_second"))
-        offer_id = res["offer_id"]
+        # The signed offer exists: whoever holds it can fill it.
+        self._in_flight = offer_id = res["offer_id"]
         rec = rpc.get_offer(offer_id)
         if rec.get("status") not in ("pending", "active"):
             raise chia.SageError(
@@ -2721,6 +2740,7 @@ class Daemon:
         fee = params.get("fee_mojos", 0)
         self._check_offer_balances(rpc, give, fee)
         res = rpc.take_offer(offer, fee_mojos=fee, auto_submit=True)
+        self._in_flight = ""  # submitted
         tx_id = res.get("transaction_id")
         if not tx_id:
             raise chia.SageError(
@@ -2760,16 +2780,22 @@ class Daemon:
             res = rpc.cancel_offer(ids[0], fee_mojos=fee, auto_submit=True)
         else:
             res = rpc.cancel_offers(ids, fee_mojos=fee, auto_submit=True)
+        self._in_flight = ""  # submitted
         inputs = ((res.get("summary") or {}).get("inputs") or [])
         ref = inputs[0].get("coin_id") if inputs else ""
+
+        def cancelled():
+            try:
+                return all((rpc.get_offer(oid) or {}).get("status")
+                           == "cancelled" for oid in ids)
+            except chia.SageError:
+                return False  # a failed read is "not seen yet"
         deadline = time.time() + self._sage_wait_timeout_s()
         while time.time() < deadline:
-            if all((rpc.get_offer(oid) or {}).get("status") == "cancelled"
-                   for oid in ids):
+            if cancelled():
                 break
             time.sleep(5)
-        if not all((rpc.get_offer(oid) or {}).get("status") == "cancelled"
-                   for oid in ids):
+        if not cancelled():
             raise chia.BroadcastUnknown(
                 ref, "cancel submitted but offer record(s) never flipped "
                 "to cancelled — broadcast, confirmation unknown; do not "
@@ -2989,28 +3015,53 @@ class Daemon:
         return selected, total
 
     def _relay_broadcast_strict(self, rpc, bundle_bytes: bytes, network: str) -> str:
+        """_relay_submit, returning the verified bundle txid."""
+        return self._relay_submit(rpc, bundle_bytes, network)["txid"]
+
+    def _relay_submit(self, rpc, bundle_bytes: bytes, network: str) -> dict:
         """Broadcast with strict local/relay/peer txid identity.
 
         The bundle txid is deterministically sha256 of its serialized
         bytes — computed locally and required to equal BOTH the relay's
-        expected_txid and the peer mempool ack txid. Raises RelayError
-        on contract violations (nothing recorded, no velocity consumed)
-        and BroadcastUnknown on any identity mismatch (fate unknown —
-        never retry; the caller ledgers approved-submit-unknown and
-        consumes velocity fail-closed).
+        expected_txid and the peer mempool ack txid. RelayRefused means
+        the bundle provably went nowhere. Everything else after the send
+        starts — a lost answer, a peer's FAILED, a missing or different
+        txid — is BroadcastUnknown: never retry; the caller ledgers
+        approved-submit-unknown and consumes velocity fail-closed.
         """
-        from spellbook import chia_relay
-        res = rpc.broadcast(bundle_bytes.hex(), network)
-        status_name = res.get("status_name", "")
-        if status_name == "FAILED" or res.get("status") == 3:
-            raise chia_relay.RelayError(
-                f"relay broadcast FAILED: {res.get('error', res)!r}")
         local_txid = hashlib.sha256(bundle_bytes).hexdigest()
+        prev, self._in_flight = self._in_flight, local_txid
+        try:
+            res = rpc.broadcast(bundle_bytes.hex(), network)
+        except chia_relay.RelayRefused:
+            self._in_flight = prev
+            raise
+        except Exception as e:
+            raise chia_relay.BroadcastUnknown(
+                local_txid,
+                f"no usable answer from the relay: {e} — bundle "
+                f"{local_txid[:16]}… may have been broadcast, do not "
+                "retry") from e
+        if not isinstance(res, dict):
+            raise chia_relay.BroadcastUnknown(
+                local_txid, f"relay broadcast returned {res!r} — fate "
+                "unknown, do not retry")
+        # status is an int (3 = FAILED) and status_name its string form.
+        if res.get("status_name") == "FAILED" or res.get("status") == 3:
+            # One peer's mempool verdict, from a node nobody vouches for: it
+            # may have passed the bundle on. Not proof that nothing moved.
+            raise chia_relay.BroadcastUnknown(
+                local_txid,
+                f"relay broadcast FAILED: {res.get('error', res)!r} — a peer "
+                "rejected the bundle, but it had already left; check the "
+                "coin on-chain before re-requesting")
         expected_txid = res.get("expected_txid")
         if not expected_txid:
-            raise chia_relay.RelayError(
-                "relay broadcast returned no expected_txid — refusing "
-                "(contract violation; bundle identity unverified)")
+            raise chia_relay.BroadcastUnknown(
+                local_txid,
+                "relay broadcast returned no expected_txid (contract "
+                "violation; bundle identity unverified) — fate unknown, do "
+                "not retry")
         if expected_txid != local_txid:
             raise chia_relay.BroadcastUnknown(
                 local_txid,
@@ -3018,15 +3069,16 @@ class Daemon:
                 f"bundle txid {local_txid[:16]}… — fate unknown, do not retry")
         txid = res.get("txid")
         if not txid:
-            raise chia_relay.RelayError(
-                "relay broadcast returned no txid — refusing "
-                "(contract violation; bundle identity unverified)")
+            raise chia_relay.BroadcastUnknown(
+                local_txid,
+                "relay broadcast returned no txid (contract violation; "
+                "bundle identity unverified) — fate unknown, do not retry")
         if txid != local_txid:
             raise chia_relay.BroadcastUnknown(
                 local_txid,
                 f"relay peer-ack txid {txid!r} != locally computed bundle "
                 f"txid {local_txid[:16]}… — fate unknown, do not retry")
-        return txid
+        return res
 
     # -- native make / take / cancel (approved execution) --
 
@@ -3354,12 +3406,13 @@ class Daemon:
         waits for a wallet transaction spending one of them (created after
         t0, the pre-call timestamp). The first matched input coin id is
         the stable ledger reference — Sage's transaction records carry
-        height/timestamp, not a bundle hash. Raises chia.SageError when
-        the response has no inputs, and chia.BroadcastUnknown when no
-        transaction appears: the broadcast happened or it didn't, so it
+        height/timestamp, not a bundle hash. Any error here is unknown
+        fate (Sage has already submitted), as is no transaction
+        appearing: the broadcast happened or it didn't, so it
         is never retried and velocity is consumed fail-closed by the
         caller.
         """
+        self._in_flight = ""  # Sage already submitted it
         inputs = [str(i.get("coin_id") or "") for i in
                   ((res or {}).get("summary") or {}).get("inputs") or []]
         inputs = [i for i in inputs if i]
@@ -4027,7 +4080,11 @@ class Daemon:
         """True when tx_id shows up in Sage's pending transactions."""
         deadline = time.time() + timeout_s
         while time.time() < deadline:
-            for tx in rpc.get_pending_transactions():
+            try:
+                pending = rpc.get_pending_transactions()
+            except chia.SageError:
+                pending = []  # a failed read is "not seen yet"
+            for tx in pending:
                 if str(tx.get("transaction_id") or tx.get("id")) == tx_id:
                     return True
             time.sleep(5)
@@ -4075,6 +4132,7 @@ class Daemon:
         t0 = time.time()
         rpc.send_xch(dest, amount, fee,
                      memos=[str(params.get("purpose", ""))[:64]])
+        self._in_flight = ""  # submitted; its coin id is not known yet
         # The approved intent, re-checked against the on-wallet transaction
         # record: destination and amount must match what was approved.
         tx = chia.wait_for_outgoing(rpc, dest, amount, t0,
@@ -5570,6 +5628,7 @@ class Daemon:
             fee_mojos=fee, receive_address=params.get("receive_address"),
             expires_at_second=expires)
         offer_id, offer = made["offer_id"], made["offer"]
+        self._in_flight = offer_id
         # From here the offer exists and is about to leave the machine.
         self._forge_mark_open(offer_id, chain, give, take, expires)
         open_note = (f"offer {offer_id} may still be filled by whoever holds "
@@ -6805,10 +6864,26 @@ class Daemon:
                 # The human approves the DECODED call — contract, method,
                 # args, value — never raw calldata. The daemon rebuilds
                 # the calldata from these fields at execution.
+                try:
+                    calldata = abi_mod.encode_function_call(
+                        p.get("method_abi"), p.get("args") or [])
+                except abi_mod.AbiError as e:
+                    calldata = None
+                    entry["warning"] = (
+                        f"this call no longer encodes ({e}); approving it "
+                        "will fail")
+                inputs = (p.get("method_abi") or {}).get("inputs") or []
                 entry.update({
                     "kind": "contract_call",
                     "contract": p.get("contract"),
                     "method": p.get("method"),
+                    # What the contract is really asked to run: the name
+                    # above is a label, the selector is what binds.
+                    "signature": "{}({})".format(
+                        (p.get("method_abi") or {}).get("name"),
+                        ",".join(str(i.get("type")) for i in inputs)),
+                    "selector": calldata[:10] if calldata else None,
+                    "calldata": calldata,
                     "args": p.get("args"),
                     "value_wei": p.get("value_wei", 0),
                     "gas_limit": p.get("gas_limit"),
@@ -6831,29 +6906,29 @@ class Daemon:
                             "coin_combine", "coin_split",
                             "coin_autocombine", "bulk_send", "multi_send",
                             "message_sign"):
-                # Full Sage wallet surface: the human sees the whole
-                # intent, never an opaque hash. "destination"/"asset"/
-                # "amount" stay None — these intents name ids and lists,
-                # not a single transfer.
+                # Full Sage wallet surface. Only a field the intent really
+                # has is shown as destination/asset/amount: a recipient
+                # must never read as "none", and a missing asset must never
+                # read as the native coin. Lists and ids are in `details`.
                 detail = {
                     "kind": intent,
                     "fee_mojos": p.get("fee_mojos", 0),
-                    "destination": None, "asset": None, "amount": None,
+                    "destination": p.get("destination"),
+                    "asset": p.get("asset"),
+                    "amount": p.get("amount_mojos"),
                 }
-                for key in ("mints", "did_id", "did_ids", "name",
-                            "option_ids", "expiration_seconds",
-                            "underlying", "strike", "ticker",
-                            "amount_mojos", "revocable", "nft_ids",
-                            "coin_ids", "output_count", "max_coins",
-                            "max_coin_amount", "addresses", "payments",
-                            "address", "public_key", "message", "sign_type"):
-                    if p.get(key) is not None:
-                        detail[key] = p[key]
+                for key, value in p.items():
+                    if value is not None and not key.startswith("_") \
+                            and key not in ("intent", "chain", "purpose"):
+                        detail.setdefault(key, value)
                 if p.get("_strike") is not None:
                     # What exercising pays (to the option creator), per
                     # asset — the human approves the strike, not just ids.
                     detail["strike_legs"] = p["_strike"]
                 entry.update(detail)
+            # Every stored field, whatever the intent: a field this method
+            # does not know about still reaches the human.
+            entry["details"] = _queue_details(p)
             out.append(entry)
         return out
 

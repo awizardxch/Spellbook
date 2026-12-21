@@ -39,8 +39,8 @@ from spellbook import __version__
 #: The Forge's own routers. A daemon may point a network elsewhere in its config
 #: (``chia.forge_responders``) — the operator's file, never the requester's call.
 DEFAULT_RESPONDERS = {
-    "mainnet": "https://forge-ui-production.up.railway.app",
-    "testnet11": "https://forge-responder.up.railway.app",
+    "mainnet": "https://api.forge.awizard.dev",
+    "testnet11": "https://testnet-api.forge.awizard.dev",
 }
 NATIVE_ID = "0" * 64
 USER_AGENT = f"spellbook/{__version__} (+https://github.com/awizardxch/Spellbook)"

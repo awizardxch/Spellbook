@@ -35,8 +35,8 @@ agent's workspace, so nothing reads it as the daemon key: it is only what
 
 | Command | Who | Does |
 |---|---|---|
-| `spellbook ceremony-key --prefix P` | daemon user or root (install.sh runs it as the daemon user) | creates the key if missing; prints the public key and the **Spellbook daemon key fingerprint** (sha256 of the SPKI DER). `--pem` prints the public PEM install.sh publishes. `--rotate` replaces it: old envelopes stop opening, the backup is required again, and the published PEM must be refreshed (re-run `install.sh --upgrade`) |
-| `spellbook ceremony-adopt --prefix P [--from PATH]` | root (install.sh --upgrade runs it) | MOVES a legacy agent-reach key into `<prefix>/ceremony/`, overwrites and unlinks the original |
+| `spellbook ceremony-key --prefix P` | daemon user or root (install.sh runs it as the daemon user) | creates the key if missing; prints the public key and the **Spellbook daemon key fingerprint** (sha256 of the SPKI DER). `--pem` prints the public PEM install.sh publishes. `--rotate` replaces it: envelopes sealed to it stop opening and the backup is required again. Run as root, it also refreshes the published PEM. A key an earlier version adopted from the agent is replaced too, and kept only for the envelope it already opens |
+| `spellbook ceremony-adopt --prefix P [--from PATH]` | root (install.sh --upgrade runs it) | if a legacy agent-reach key opens the current sealed envelope, MOVES it to `<prefix>/ceremony/retired-*.pem`, then overwrites and unlinks the original; otherwise refuses and leaves it. It never becomes the ceremony key |
 | `spellbook-ceremony url seal\|restore\|backup` | anyone, the agent included | the hosted link, public key in the URL fragment, plus the fingerprint |
 | `spellbook-ceremony inspect FILE` | anyone | an envelope's public header (kind, key fingerprint) |
 | `sudo -u spellbook spellbook-ceremony apply FILE` | daemon user or root | opens a seal/unlock envelope and seals or unlocks |
@@ -111,8 +111,11 @@ separation for software to enforce; the daemon warns at every start.
 Earlier versions had the agent mint the key and keep `private.pem` in
 `~/workspace/.spellbook/seed-derive/`. Root runs `sudo spellbook
 ceremony-adopt --prefix /opt/spellbook [--from PATH]` (`install.sh
---upgrade` does it too): the key moves into the daemon's directory and the
-agent's copy is overwritten and unlinked. Guaranteed: the old path no
+--upgrade` does it too): if the key opens the sealed envelope in use, it
+moves into the daemon's directory as a retired key and the agent's copy is
+overwritten and unlinked. It opens that envelope and nothing else: the
+daemon always makes, and publishes, a new key of its own, because the agent
+may hold a copy of the old one or have planted it. Guaranteed: the old path no
 longer holds the key, and the file was overwritten in place where it was
 writable. Not guaranteed: that no copy survives (journaling/copy-on-write
 filesystems, SSD remapping, snapshots, backups, or a copy the agent

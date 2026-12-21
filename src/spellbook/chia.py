@@ -70,6 +70,10 @@ PREFIXES = {
 _HEX64_OFFER = re.compile(r"[0-9a-fA-F]{64}")
 
 
+# Sage 0.13 answers these wallet errors with HTTP 500, before any submit.
+_SAGE_REFUSED = frozenset({"Insufficient funds", "Insufficient derivations"})
+
+
 class SageError(Exception):
     """Any Sage RPC failure — transport, protocol, or RPC-side."""
 
@@ -244,7 +248,27 @@ class SageRpc:
     def call(self, endpoint: str, body: dict | None = None) -> dict:
         """POST /{endpoint} with a JSON body; returns the parsed JSON response."""
         payload = json.dumps(body or {}).encode()
+        # Calls that can move value: Sage signs and submits on its own (or,
+        # for make_offer, writes an offer anyone can fill). Once such a call
+        # is sent, a lost or unclear answer is not a failure.
+        spends = bool(body) and (body.get("auto_submit") is True
+                                 or endpoint.strip("/") == "make_offer")
+
+        def failed(msg):
+            if spends:
+                return BroadcastUnknown(
+                    "", f"{msg} — the request reached Sage, so it may have "
+                    "been carried out; do not retry blindly")
+            return SageError(msg)
         conn = self._connection()
+        try:
+            conn.connect()
+        except SageError:
+            conn.close()
+            raise
+        except Exception as e:
+            conn.close()
+            raise SageError(f"Sage RPC transport failure on /{endpoint}: {e}") from e
         try:
             conn.request("POST", "/" + endpoint.lstrip("/"), body=payload,
                          headers={"Content-Type": "application/json"})
@@ -253,17 +277,22 @@ class SageRpc:
         except SageError:
             raise
         except Exception as e:
-            raise SageError(f"Sage RPC transport failure on /{endpoint}: {e}") from e
+            raise failed(f"Sage RPC transport failure on /{endpoint}: {e}") from e
         finally:
             conn.close()
         if resp.status < 200 or resp.status >= 300:
             # Sage returns errors as plain text, not JSON.
-            raise SageError(f"Sage /{endpoint} -> HTTP {resp.status}: "
-                            f"{raw.decode(errors='replace')[:500]}")
+            text = raw.decode(errors="replace")[:500]
+            msg = f"Sage /{endpoint} -> HTTP {resp.status}: {text}"
+            # Sage submits first and summarizes after, so a 500 can follow a
+            # submit. Its 4xx and these wallet errors come before it.
+            if 400 <= resp.status < 500 or text.strip() in _SAGE_REFUSED:
+                raise SageError(msg)
+            raise failed(msg)
         try:
             return json.loads(raw.decode())
         except Exception as e:
-            raise SageError(f"Sage /{endpoint} returned non-JSON: {e}") from e
+            raise failed(f"Sage /{endpoint} returned non-JSON: {e}") from e
 
     # ---- convenience wrappers ----
 
@@ -413,7 +442,8 @@ class SageRpc:
             body["expires_at_second"] = expires_at_second
         out = self.call("make_offer", body)
         if not out.get("offer") or not out.get("offer_id"):
-            raise SageError(f"/make_offer gave no offer: {out!r}")
+            raise BroadcastUnknown(
+                "", f"/make_offer gave no offer: {out!r}")
         return out
 
     def take_offer(self, offer: str, fee_mojos: int = 0,
@@ -980,6 +1010,15 @@ def cat_balance(rpc: SageRpc, asset_id: str) -> int:
     raise SageError(f"CAT {asset_id[:16]}… not in wallet — refusing")
 
 
+def _recent(rpc: SageRpc) -> list:
+    """Recent transactions while polling for one already submitted. A failed
+    read is "not seen yet": it must not turn a sent spend into a failure."""
+    try:
+        return rpc.recent_transactions(limit=10)
+    except SageError:
+        return []
+
+
 def wait_for_outgoing(rpc: SageRpc, destination: str, amount_mojos: int,
                       since_ts: float, timeout_s: int = 180,
                       poll_s: int = 5, asset_ref: str | None = None) -> dict:
@@ -998,7 +1037,7 @@ def wait_for_outgoing(rpc: SageRpc, destination: str, amount_mojos: int,
     ref = asset_ref.lower() if asset_ref else None
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        for tx in rpc.recent_transactions(limit=10):
+        for tx in _recent(rpc):
             ts = tx.get("timestamp") or 0
             if ts < since_ts - 60:
                 continue
@@ -1040,7 +1079,7 @@ def wait_for_tx_by_inputs(rpc: SageRpc, input_coin_ids: list,
     wanted = {str(c).lower() for c in input_coin_ids if c}
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        for tx in rpc.recent_transactions(limit=10):
+        for tx in _recent(rpc):
             ts = tx.get("timestamp") or 0
             if ts < since_ts - 60:
                 continue
@@ -1071,7 +1110,7 @@ def wait_for_nft_transfer(rpc: SageRpc, nft_ref: str, destination: str,
     ref = nft_ref.lower()
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        for tx in rpc.recent_transactions(limit=10):
+        for tx in _recent(rpc):
             ts = tx.get("timestamp") or 0
             if ts < since_ts - 60:
                 continue

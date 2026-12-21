@@ -28,7 +28,9 @@ Safety rails:
   into a double-spend.
 """
 import json
+import socket
 import time
+import urllib.error
 import urllib.request
 
 from coincurve import PrivateKey, PublicKey
@@ -67,10 +69,22 @@ class EvmError(Exception):
     pass
 
 
+class RpcNotReached(EvmError):
+    """The connection was never made, so the request was never sent."""
+
+
+class RpcErrorReply(EvmError):
+    """The node answered the request with a JSON-RPC error."""
+
+
+class TxReverted(EvmError):
+    """A receipt says the tx was mined and reverted: no value moved."""
+
+
 class BroadcastUnknown(EvmError):
-    """The signed tx was accepted by the node (a tx hash exists) but no
-    receipt arrived within the wait window — the spend left the machine and
-    its fate is UNKNOWN. Callers must NOT retry blindly (that would
+    """The signed tx was handed to the node, or may have been, and no
+    receipt settles it — treat the spend as having left the machine: its
+    fate is UNKNOWN. Callers must NOT retry blindly (that would
     double-spend); they ledger the hash as unresolved and let a human
     reconcile before any re-request."""
 
@@ -145,9 +159,12 @@ class Rpc:
             with urllib.request.urlopen(req, timeout=self.timeout) as r:
                 resp = json.load(r)
         except Exception as e:
-            raise EvmError(f"RPC unreachable ({method}): {e}")
+            refused = isinstance(e, urllib.error.URLError) and isinstance(
+                e.reason, (ConnectionRefusedError, socket.gaierror))
+            raise (RpcNotReached if refused else EvmError)(
+                f"RPC unreachable ({method}): {e}") from e
         if "error" in resp:
-            raise EvmError(f"RPC error ({method}): {resp['error']}")
+            raise RpcErrorReply(f"RPC error ({method}): {resp['error']}")
         return resp.get("result")
 
     def chain_id(self) -> int:
@@ -220,11 +237,14 @@ class Rpc:
     def wait_receipt(self, tx_hash: str, timeout: int = 90, poll: float = 1.0):
         deadline = time.time() + timeout
         while time.time() < deadline:
-            r = self.receipt(tx_hash)
+            try:
+                r = self.receipt(tx_hash)
+            except EvmError:
+                r = None  # one lost answer says nothing about the tx
             if r is not None:
                 return r
             time.sleep(poll)
-        # The tx was broadcast and accepted (send_raw_tx returned a hash),
+        # The tx was broadcast,
         # but no receipt arrived in time. It may still confirm later —
         # raise the unknown state, never a plain failure: a plain failure
         # invites a blind retry, and a blind retry double-spends.
@@ -233,6 +253,59 @@ class Rpc:
             f"tx {tx_hash} broadcast but no receipt within {timeout}s — "
             "confirmation UNKNOWN. Do not re-request blindly; reconcile "
             "the hash on-chain first.")
+
+
+# --- broadcast ----------------------------------------------------------------
+# Node errors that mean this tx was never accepted. Deliberately short:
+# "already known" and "nonce too low" are NOT here, because a node (or a
+# provider retrying behind it) also says them about a tx it already took.
+_REJECTED = ("insufficient funds", "intrinsic gas too low",
+             "exceeds block gas limit", "transaction underpriced",
+             "max fee per gas less than block base fee",
+             "invalid sender", "invalid chain id")
+
+
+def send_and_wait(rpc, signed: dict) -> tuple:
+    """Broadcast a signed tx and wait for its receipt.
+
+    Returns (tx_hash, receipt, block) once the tx succeeded. The hash is the
+    one computed locally from the signed bytes, never the node's answer.
+    From the moment the send starts there are only three ways out besides
+    success: a plain EvmError when the reply PROVES the tx was not taken,
+    TxReverted when a receipt says so, and BroadcastUnknown for everything
+    else (timeouts, dropped connections, malformed answers).
+    """
+    tx_hash = signed["tx_hash"]
+
+    def unknown(why):
+        return BroadcastUnknown(
+            tx_hash,
+            f"tx {tx_hash} may have been broadcast ({why}) — confirmation "
+            "UNKNOWN. Do not re-request blindly; reconcile the hash "
+            "on-chain first.")
+    try:
+        rpc.send_raw_tx(signed["raw_hex"])
+    except RpcNotReached:
+        raise
+    except Exception as e:
+        if isinstance(e, RpcErrorReply) and any(
+                s in str(e).lower() for s in _REJECTED):
+            raise
+        raise unknown(e) from e
+    try:
+        rcpt = rpc.wait_receipt(tx_hash)
+        ok = int(rcpt["status"], 16) == 1
+    except BroadcastUnknown:
+        raise
+    except Exception as e:
+        raise unknown(f"unreadable receipt: {e!r}") from e
+    if not ok:
+        raise TxReverted(f"tx {tx_hash} reverted on-chain")
+    try:
+        block = int(rcpt.get("blockNumber", "0x0"), 16)
+    except (TypeError, ValueError):
+        block = 0
+    return tx_hash, rcpt, block
 
 
 # --- signing ------------------------------------------------------------------
