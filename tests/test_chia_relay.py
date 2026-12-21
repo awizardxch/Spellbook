@@ -134,7 +134,7 @@ class _FakeCoinRpc:
         self.script = list(script)
         self.calls = 0
 
-    def coin(self, coin_id_hex):
+    def coin(self, coin_id_hex, network=None):
         self.calls += 1
         kind, payload = self.script.pop(0)
         if kind == "ok":
@@ -280,6 +280,9 @@ class TestTokenProvider:
                 return b'{"ok": true}'
 
         class FakeConn:
+            def connect(self):
+                pass
+
             def request(self, method, path, body=None, headers=None):
                 captured["headers"] = headers
 

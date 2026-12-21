@@ -75,7 +75,7 @@ class FakeRelayRpc:
                        else local_txid)
         return res
 
-    def coin(self, coin_id_hex):
+    def coin(self, coin_id_hex, network=None):
         return {}
 
 
@@ -342,7 +342,7 @@ def test_failed_broadcast_raises(daemon):
         "ok": True, "status": 3, "status_name": "FAILED",
         "error": "double spend",
     }
-    with pytest.raises(RelayError, match="FAILED"):
+    with pytest.raises(BroadcastUnknown, match="FAILED"):
         d._execute_chia_spend_via_relay({
             "chain": "chia-testnet",
             "destination": dest_addr,
@@ -473,7 +473,7 @@ class TestAuditFixes20260921:
         dest_ph = _wallet_ph(seed, 1)
         dest_addr = chia_sign.address_for_puzzle_hash(dest_ph, "txch")
         fake.broadcast_expected_txid = ""
-        with pytest.raises(RelayError, match="expected_txid"):
+        with pytest.raises(BroadcastUnknown, match="expected_txid"):
             d._execute_chia_spend_via_relay({
                 "chain": "chia-testnet",
                 "destination": dest_addr,

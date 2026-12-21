@@ -277,6 +277,7 @@ class _FakeEvmRpc:
         return 10 ** 9
 
     def send_raw_tx(self, raw):
+        type(self).last_raw = raw
         self.sent.append(raw)
         return "0xdeadbeef"
 
@@ -321,7 +322,10 @@ def test_evm_broadcast_unknown_is_not_a_failure(tmp_path, monkeypatch):
     resp = d.rt_request_spend(_evm_params(), "muse_test")
     assert resp["ok"] is True
     assert resp["decision"] == "approved-submit-unknown"
-    assert resp["tx_hash"] == "0xdeadbeef"
+    # the hash of the signed bytes, not whatever the node answered
+    want = "0x" + evm_mod.keccak256(
+        bytes.fromhex(_FakeEvmRpc.last_raw.removeprefix("0x"))).hex()
+    assert resp["tx_hash"] == want
     # velocity consumed fail-closed (assume it lands)
     assert d.spent_last_24h("evm-46630", "native") == 10 ** 15
     rows = d.ledger.read_all()
@@ -329,7 +333,7 @@ def test_evm_broadcast_unknown_is_not_a_failure(tmp_path, monkeypatch):
     assert any(x == "executing" for x in decisions)
     unknown = [r for r in rows
                if r["decision"].startswith("approved-submit-unknown")]
-    assert len(unknown) == 1 and unknown[0]["sighash"] == "0xdeadbeef"
+    assert len(unknown) == 1 and unknown[0]["sighash"] == want
 
 
 def test_unresolved_executions_flags_crash_window(tmp_path, monkeypatch):

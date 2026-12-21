@@ -758,8 +758,8 @@ def main(argv=None):
 
     ca_ = sub.add_parser(
         "ceremony-adopt",
-        help="move a legacy ceremony key out of agent reach into the "
-             "daemon's dir (root)")
+        help="move a legacy ceremony key out of agent reach, kept only to "
+             "open the envelope it already sealed (root)")
     ca_.add_argument("--prefix", default="/opt/spellbook")
     ca_.add_argument("--from", dest="src", default=None,
                      help="legacy key path (default: spellbook.json "
@@ -1212,6 +1212,13 @@ def main(argv=None):
         try:
             if a.cmd == "ceremony-key":
                 info = custody.generate_ceremony_key(a.prefix, rotate=a.rotate)
+                # A new key must reach the published copy, or the next link
+                # would still carry the old one.
+                if not custody.publish_public_key(a.prefix) and a.rotate:
+                    print(f"{custody.PUBLISHED_PUB_PATH} was NOT refreshed "
+                          "and may still hold the old key: run `sudo "
+                          "spellbook ceremony-key` with the same --prefix",
+                          file=sys.stderr)
                 if a.pem:
                     sys.stdout.write(custody.public_pem(a.prefix).decode() + "\n")
                 elif a.public_only:

@@ -59,6 +59,11 @@ class RelayError(Exception):
     """Any relay API failure — transport, auth, protocol, or relay-side."""
 
 
+class RelayRefused(RelayError):
+    """The request provably went nowhere: it was never sent, or the relay
+    refused it before handing anything to a peer."""
+
+
 class BroadcastUnknown(RelayError):
     """The bundle was submitted but confirmation is unknown.
 
@@ -71,6 +76,8 @@ class BroadcastUnknown(RelayError):
         super().__init__(note)
         self.reference = reference
 
+
+_REFUSED_STATUS = frozenset({400, 401, 403, 404, 405, 413, 415, 422, 429})
 
 # MempoolInclusionStatus from Chia (mempool_inclusion_status.py)
 MEMPOOL_STATUS = {
@@ -173,7 +180,7 @@ class RelayRpc:
             try:
                 return self._token_provider(self._url)
             except Exception as e:
-                raise RelayError(
+                raise RelayRefused(
                     f"relay credential provider failed: {e}") from e
         return self._token
 
@@ -186,6 +193,12 @@ class RelayRpc:
         }
         conn = self._connection()
         try:
+            conn.connect()
+        except Exception as e:
+            conn.close()
+            raise RelayRefused(
+                f"relay transport failure on {method} {path}: {e}") from e
+        try:
             conn.request(method, path, body=payload, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
@@ -197,9 +210,16 @@ class RelayRpc:
         if resp.status < 200 or resp.status >= 300:
             # Don't leak the token in error messages; raw may contain
             # relay-side error text which is safe to surface.
-            raise RelayError(
-                f"relay {method} {path} -> HTTP {resp.status}: "
-                f"{raw.decode(errors='replace')[:500]}")
+            text = raw.decode(errors="replace")[:500]
+            # 4xx: our relay validates before it broadcasts. Its two 503s
+            # ("no peers connected", "network X not running") also come
+            # first; any other 5xx may follow the hand-off to a peer.
+            refused = (resp.status in _REFUSED_STATUS
+                       or (resp.status == 503
+                           and ("no peers connected" in text
+                                or "not running" in text)))
+            raise (RelayRefused if refused else RelayError)(
+                f"relay {method} {path} -> HTTP {resp.status}: {text}")
         try:
             return json.loads(raw.decode())
         except Exception as e:
@@ -266,13 +286,13 @@ class RelayRpc:
         the relay's sha256 of the bundle bytes it received.
         """
         if not isinstance(spend_bundle, str) or not spend_bundle:
-            raise RelayError("spend_bundle must be a non-empty hex string")
+            raise RelayRefused("spend_bundle must be a non-empty hex string")
         try:
             raw = bytes.fromhex(spend_bundle)
         except ValueError:
-            raise RelayError("spend_bundle is not valid hex")
+            raise RelayRefused("spend_bundle is not valid hex")
         if len(raw) > 5 * 1024 * 1024:
-            raise RelayError(
+            raise RelayRefused(
                 f"spend bundle too large ({len(raw)} > 5MB)")
         # Fail fast on obvious key-material smuggling: the relay also
         # rejects, but we never even send.
@@ -360,7 +380,8 @@ class RelayRpc:
 def wait_for_confirmation(rpc: RelayRpc, coin_id_hex: str,
                           timeout_s: int = 180,
                           poll_s: int = 5,
-                          created: bool = False) -> dict:
+                          created: bool = False,
+                          network: str | None = None) -> dict:
     """Poll /v1/coin/{coin_id} until the spend is confirmed on-chain.
 
     The relay returns {ok, coin: {...}} (HTTP 404 while the coin is not
@@ -380,7 +401,7 @@ def wait_for_confirmation(rpc: RelayRpc, coin_id_hex: str,
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         try:
-            info = rpc.coin(coin_id_hex)
+            info = rpc.coin(coin_id_hex, network)
         except RelayError as e:
             if "HTTP 404" not in str(e):
                 raise

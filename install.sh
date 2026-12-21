@@ -878,9 +878,12 @@ fi
 # agent to put in the hosted ceremony page link (review S-17). The same key
 # opens the hosted pages' seal/unlock/restore envelopes
 # (`sudo -u spellbook spellbook-ceremony apply|restore`).
-# Upgrade first MOVES any key the old agent-run ceremony left in the
-# agent's workspace into that dir (overwrite + unlink the original), so an
-# envelope sealed to it keeps opening at daemon start.
+# A key the old agent-run ceremony left in the agent's workspace is never
+# trusted as the daemon's: the agent may hold a copy, or have planted it.
+# Upgrade moves it out of the agent's reach ONLY when it opens the envelope
+# this install already uses, and keeps it for that envelope alone. The key
+# published below is always one the daemon made itself (`ceremony-key` also
+# replaces a key an earlier version adopted).
 if [ "$UPGRADE" = "1" ]; then
   AGENT_HOME="$(getent passwd "$AGENT_USER" | cut -d: -f6)"
   LEGACY_CEREMONY_KEY="$("${VENV}/bin/python" - "$PREFIX" "$AGENT_HOME" <<'EOF'
@@ -897,10 +900,11 @@ EOF
 )"
   if [ -e "$LEGACY_CEREMONY_KEY" ] || [ -L "$LEGACY_CEREMONY_KEY" ]; then
     if "${VENV}/bin/spellbook" ceremony-adopt --prefix "${PREFIX}" --from "$LEGACY_CEREMONY_KEY"; then
-      log "moved the agent-held ceremony key into ${PREFIX}/ceremony (S-16); treat it as exposed and re-seed when practical"
+      log "moved the agent-held ceremony key into ${PREFIX}/ceremony (S-16), for the current envelope only; treat it as exposed and re-seed when practical"
     else
-      warn "could NOT move the ceremony key at ${LEGACY_CEREMONY_KEY} out of the"
-      warn "agent's reach (S-16). The agent can still decrypt the live seed. Fix:"
+      warn "left the key at ${LEGACY_CEREMONY_KEY} where it is (reason above)."
+      warn "It is not trusted for new ceremonies. If it does open your current"
+      warn "sealed envelope, the agent can decrypt the live seed; retry with:"
       warn "  sudo ${VENV}/bin/spellbook ceremony-adopt --prefix ${PREFIX} --from ${LEGACY_CEREMONY_KEY}"
     fi
   fi

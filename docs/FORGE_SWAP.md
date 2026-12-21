@@ -9,8 +9,8 @@ against. Every rule here was exercised against the hosted responder on
 2026-09-26; the one live settle that verified it is recorded at the end.
 
 - **Base URL:** the router for the network, never the static site:
-  mainnet `https://forge-ui-production.up.railway.app`, testnet11
-  `https://forge-responder.up.railway.app`. Each serves the contract at
+  mainnet `https://api.forge.awizard.dev`, testnet11
+  `https://testnet-api.forge.awizard.dev`. Each serves the contract at
   `/docs/FORGE_AGENT_API.md`; `GET /api/v1/agent/markets` names the
   `network` it serves.
 - **Network:** mainnet (live since 2026-10-09) and testnet11.

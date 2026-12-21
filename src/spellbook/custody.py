@@ -81,6 +81,10 @@ CEREMONY_PUB_PEM = "ceremony.pub.pem"
 # agent cannot read the copy beside the key.
 PUBLISHED_PUB_PATH = "/usr/local/share/spellbook/ceremony.pub.pem"
 CEREMONY_META = "key.json"
+# Keys an old agent-run ceremony made, kept only to open the envelope that is
+# already live. Never published, never used for a new ceremony.
+RETIRED_KEY = "retired-{}.pem"
+DEFAULT_PREFIX = "/opt/spellbook"
 BACKUP_STATE = "backup.json"
 LEGACY_KEY_PATH = "~/workspace/.spellbook/seed-derive/private.pem"
 ENVELOPE_PREFIX = "SPELLBOOK-SEED-ENC2."
@@ -284,8 +288,88 @@ def key_origin(prefix: str) -> str | None:
         return None
 
 
+def _install_new_key(prefix: str) -> dict:
+    from Crypto.PublicKey import RSA
+    _ensure_private_dir(prefix)
+    key = RSA.generate(2048)
+    _write_exclusive(ceremony_key_path(prefix),
+                     key.export_key(format="PEM", pkcs=8), 0o600, prefix)
+    pub, fp = _public_b64(key)
+    _write_public(prefix, key)
+    _write_meta(prefix, "generated")
+    return {"public_key_b64": pub, "fingerprint": fp, "created": True}
+
+
+def _retire_key(prefix: str, key) -> str:
+    """Keep `key` in the daemon's dir for decrypting the live envelope."""
+    _ensure_private_dir(prefix)
+    path = os.path.join(ceremony_dir(prefix),
+                        RETIRED_KEY.format(_public_b64(key)[1][:16]))
+    pem = key.export_key(format="PEM", pkcs=8)
+    _write_exclusive(path, pem, 0o600, prefix)
+    if read_private_key(path, prefix_owner(prefix)).export_key(
+            format="PEM", pkcs=8) != pem:
+        raise CustodyError(f"read-back of {path} failed")
+    return path
+
+
+def retired_key_paths(prefix: str) -> list[str]:
+    d = ceremony_dir(prefix)
+    head, tail = RETIRED_KEY.split("{}")
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return []
+    return [os.path.join(d, n) for n in names
+            if n.startswith(head) and n.endswith(tail)]
+
+
+def _opens_live_envelope(cfg: dict | None, key) -> bool:
+    path = (cfg or {}).get("sealed_envelope_path")
+    if not path:
+        return False
+    try:
+        decrypt_envelope(_read_envelope(os.path.expanduser(path)), key)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def publish_public_key(prefix: str, dest: str | None = None) -> str | None:
+    """Refresh the root-owned published PEM (what the ceremony links use).
+
+    Returns the path, or None when it was left alone: not root, install.sh
+    never made the directory, or `prefix` is not the install it belongs to
+    (a second prefix must not replace the live one's key)."""
+    dest = dest or PUBLISHED_PUB_PATH
+    d = os.path.dirname(dest)
+    ours = (os.path.abspath(prefix) == DEFAULT_PREFIX
+            or (load_cfg(prefix) or {}).get("ceremony_pub_path") == dest)
+    if _geteuid() != 0 or not ours or not os.path.isdir(d):
+        return None
+    tmp = f"{dest}.tmp-{secrets.token_hex(4)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(public_pem(prefix) + b"\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return dest
+
+
 def generate_ceremony_key(prefix: str, *, rotate: bool = False) -> dict:
     """Create the daemon's ceremony keypair, or report the existing one.
+
+    A key an earlier version ADOPTED from the agent's files is not kept as
+    the daemon's: the agent may hold a copy, and the fingerprint the human
+    checks would vouch for it. It is retired (it still opens the envelope
+    already in use) and a new key takes its place.
 
     Returns {"public_key_b64", "fingerprint", "created"} — public material
     only. Rotating makes every envelope sealed to the old key unreadable,
@@ -296,18 +380,14 @@ def generate_ceremony_key(prefix: str, *, rotate: bool = False) -> dict:
     path = ceremony_key_path(prefix)
     if os.path.lexists(path) and not rotate:
         key = read_private_key(path, prefix_owner(prefix))
-        pub, fp = _public_b64(key)
-        return {"public_key_b64": pub, "fingerprint": fp, "created": False}
-    from Crypto.PublicKey import RSA
-    _ensure_private_dir(prefix)
-    key = RSA.generate(2048)
-    _write_exclusive(path, key.export_key(format="PEM", pkcs=8), 0o600, prefix)
-    pub, fp = _public_b64(key)
-    _write_public(prefix, key)
-    _write_meta(prefix, "generated")
+        if key_origin(prefix) != "adopted":
+            pub, fp = _public_b64(key)
+            return {"public_key_b64": pub, "fingerprint": fp, "created": False}
+        _retire_key(prefix, key)
+    info = _install_new_key(prefix)
     if rotate:
         require_backup(prefix)
-    return {"public_key_b64": pub, "fingerprint": fp, "created": True}
+    return info
 
 
 def public_key_info(prefix: str) -> dict | None:
@@ -401,42 +481,38 @@ def secure_remove(path: str) -> dict:
 
 
 def adopt_ceremony_key(prefix: str, src: str, *, check_runner: bool = True) -> dict:
-    """MOVE a ceremony key out of agent reach into <prefix>/ceremony/.
+    """Move an old agent-made ceremony key out of agent reach, to open the
+    envelope already in use and for nothing else.
 
-    Refuses when the destination itself is in agent reach (no daemon-user
-    split): moving the key within the agent's own files closes nothing and
-    could lose it on a VM wipe. Returns {"moved_to", "overwritten",
-    "unlinked"} (see secure_remove for what those guarantee).
+    The agent wrote that file and may hold a copy (or have planted it), so
+    it never becomes the daemon's ceremony key: it is kept as a retired key
+    and the daemon gets a new one of its own. Refused when it does not open
+    the live envelope — no ceremony here ever used it — and when the
+    destination is itself in agent reach (no daemon-user split): moving the
+    key within the agent's own files closes nothing and could lose it on a
+    VM wipe. Returns {"moved_to", "overwritten", "unlinked"} (see
+    secure_remove for what those guarantee).
     """
     cfg = load_cfg(prefix)
     if check_runner:
         _check_runner(prefix, cfg)
-    dest = ceremony_key_path(prefix)
+    own = ceremony_key_path(prefix)
     owner = prefix_owner(prefix)
     reason = agent_reach_reason(ceremony_dir(prefix), agent_uids(cfg), owner)
     if reason:
         raise CustodyError(f"the daemon's own dir is in agent reach: {reason}")
     src = os.path.abspath(os.path.expanduser(src))
-    if os.path.exists(dest) and os.path.samefile(src, dest):
-        return {"moved_to": dest, "overwritten": False, "unlinked": False}
+    if os.path.exists(own) and os.path.samefile(src, own):
+        return {"moved_to": own, "overwritten": False, "unlinked": False}
     key = read_private_key(src, owner, strict=False)
-    pem = key.export_key(format="PEM", pkcs=8)
-    if os.path.lexists(dest):
-        mine = read_private_key(dest, owner)
-        if mine.publickey().export_key(format="DER") != \
-                key.publickey().export_key(format="DER"):
-            raise CustodyError(
-                f"the daemon already holds a different ceremony key at {dest}; "
-                f"{src} was left in place — the human decides which envelope "
-                "is live")
-    else:
-        _ensure_private_dir(prefix)
-        _write_exclusive(dest, pem, 0o600, prefix)
-        _write_public(prefix, key)
-        _write_meta(prefix, "adopted")
-    # Read back before destroying the only other copy.
-    if read_private_key(dest, owner).export_key(format="PEM", pkcs=8) != pem:
-        raise CustodyError(f"read-back of {dest} failed; {src} left in place")
+    if not _opens_live_envelope(cfg, key):
+        raise CustodyError(
+            f"the key at {src} does not open this install's sealed envelope, "
+            "so nothing here needs it. It was left in place and is not "
+            "trusted; delete it if you do not recognize it")
+    dest = _retire_key(prefix, key)  # read back before the original goes
+    if not os.path.lexists(own):
+        _install_new_key(prefix)
     res = secure_remove(src)
     res["moved_to"] = dest
     return res
@@ -515,7 +591,7 @@ def load_envelope_seed(prefix: str, cfg: dict, *, adopt: bool = True) -> tuple[b
             try:
                 res = adopt_ceremony_key(prefix, legacy, check_runner=False)
                 warnings.append(
-                    f"moved the ceremony key from {legacy} into {own} "
+                    f"moved the ceremony key from {legacy} to {res['moved_to']} "
                     f"(original overwritten: {res['overwritten']}, unlinked: "
                     f"{res['unlinked']}). It was in agent reach: re-seed when "
                     "practical.")
@@ -531,7 +607,8 @@ def load_envelope_seed(prefix: str, cfg: dict, *, adopt: bool = True) -> tuple[b
                 f"the ceremony key at {legacy} is in agent reach and stays "
                 f"there: {sep}")
     envelope = _read_envelope(envelope_path)
-    if not os.path.lexists(own) and not os.path.lexists(legacy):
+    retired = retired_key_paths(prefix)
+    if not (os.path.lexists(own) or retired or os.path.lexists(legacy)):
         raise FileNotFoundError(
             f"ceremony private key not found at {own} — cannot load sealed "
             "seed. Generate it as the daemon user (`sudo spellbook "
@@ -543,8 +620,19 @@ def load_envelope_seed(prefix: str, cfg: dict, *, adopt: bool = True) -> tuple[b
             seed = decrypt_envelope(envelope, key)
             source, origin = "daemon", key_origin(prefix) or "generated"
         except ValueError:
-            if not os.path.lexists(legacy):
+            if not retired and not os.path.lexists(legacy):
                 raise
+    for path in retired:
+        if seed is not None:
+            break
+        try:
+            seed = decrypt_envelope(envelope, read_private_key(path, owner))
+            source, origin = "daemon", "adopted"
+        except ValueError:
+            continue
+    if seed is None and not os.path.lexists(legacy):
+        raise ValueError("no ceremony key on this host opens the sealed "
+                         "envelope — refusing")
     if seed is None:
         # Only a key still in agent reach opens this envelope (an old
         # ceremony whose key could not be moved). Keep the wallet running,
