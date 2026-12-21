@@ -35,7 +35,8 @@ _FIELD_P = (_FIELD_P << 96) | 0xB153FFFFB9FEFFFFFFFFAAAB
 # EVM entries must cover every chain in evm.CHAINS: the info string is
 # parameterized by chain name, so each chain gets its own derived key.
 CHAINS = ("evm-1", "evm-11155111", "evm-4663", "evm-46630", "evm-8453",
-          "evm-84532", "chia-mainnet", "chia-testnet")
+          "evm-84532", "evm-42161", "evm-421614", "chia-mainnet",
+          "chia-testnet")
 
 
 def info_string(chain: str, label: str) -> str:

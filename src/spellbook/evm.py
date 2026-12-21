@@ -54,6 +54,10 @@ CHAINS = {
                  "name": "Base"},
     "evm-84532": {"chain_id": 84532, "testnet": True,
                   "name": "Base Sepolia"},
+    "evm-42161": {"chain_id": 42161, "testnet": False,
+                  "name": "Arbitrum One"},
+    "evm-421614": {"chain_id": 421614, "testnet": True,
+                   "name": "Arbitrum Sepolia"},
 }
 
 TRANSFER_GAS_LIMIT = 21_000
