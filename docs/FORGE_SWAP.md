@@ -89,7 +89,8 @@ against. Every rule here was exercised against the hosted responder on
 {intent: "forge_swap", chain: "chia-mainnet" | "chia-testnet",
  asset_in, asset_out,              "native" or a 64-hex CAT id
  amount_in_mojos,                  sold exactly
- min_amount_out_mojos,             the least it will take
+ min_amount_out_mojos,             the least it will take; the daemon raises
+                                   it to near its own quote (step 1)
  fee_mojos,                        > 0, at most chia.forge_max_fee_mojos
  purpose?}
 ```
@@ -109,7 +110,11 @@ any of them is refused. What the daemon does with it, in order:
    the wallet's own addresses (public on chain) so the fee is priced at the
    rate the settle lane will charge these coins: an exempt or tiered wallet
    sized at the public rate asks too little and is refused. A route paying
-   below the minimum is refused; nothing is queued. Multi-hop and vault
+   below the minimum is refused; nothing is queued. **The minimum that binds
+   is the daemon's:** the higher of `min_amount_out_mojos` and the quote less
+   `chia.forge_max_quote_drop_bps` (default 200 = 2%, at most 1000). The
+   requester can make it stricter, never looser. If the price falls further
+   before approval, nothing is signed: request again. Multi-hop and vault
    routes cannot be wallet-built (the website keeps them site-built too).
 2. **Queue for the human, always** (`ALWAYS_QUEUE_INTENTS`), even when
    auto-approve would pass it; caps can still deny it. The queue entry

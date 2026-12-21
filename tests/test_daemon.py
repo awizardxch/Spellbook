@@ -327,7 +327,9 @@ def test_evm_broadcast_unknown_is_not_a_failure(tmp_path, monkeypatch):
         bytes.fromhex(_FakeEvmRpc.last_raw.removeprefix("0x"))).hex()
     assert resp["tx_hash"] == want
     # velocity consumed fail-closed (assume it lands)
-    assert d.spent_last_24h("evm-46630", "native") == 10 ** 15
+    # the amount, plus the most the tx can pay in fees (30000 x 1.25 gwei)
+    assert d.spent_last_24h("evm-46630", "native") == \
+        10 ** 15 + 30_000 * 1_250_000_000
     rows = d.ledger.read_all()
     decisions = [r["decision"] for r in rows]
     assert any(x == "executing" for x in decisions)
@@ -455,7 +457,7 @@ def test_dex_error_during_approve_is_submit_failed_not_crash(tmp_path, monkeypat
     d.queue["99"] = {"params": params, "muse_id": "muse_test",
                      "queued_at": 0}
 
-    def _boom(self, p):
+    def _boom(self, p, **kw):
         raise dex_mod.DexError("DEX API unreachable: boom")
 
     monkeypatch.setattr(Daemon, "_execute_spend", _boom)

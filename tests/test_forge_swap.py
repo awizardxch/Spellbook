@@ -357,7 +357,9 @@ def test_always_queued_even_under_auto_approve(forge_daemon):
     item = next(q for q in d._decoded_queue() if q["queue_id"] == qid)
     assert item["kind"] == "forge_swap"
     assert item["give"] == [{"asset": "native", "amount_mojos": 2_000_000}]
-    assert item["take_at_least"] == [{"asset": CAT, "amount_mojos": 550}]
+    # 2% under the quote of 600, not the requester's looser 550
+    assert item["take_at_least"] == [{"asset": CAT, "amount_mojos": 588}]
+    assert item["requester_min_out_mojos"] == 550
     assert item["router"] == TESTNET_ROUTER and item["network"] == "testnet11"
     assert item["expected_out_mojos"] == 600 and item["price_impact_bps"] == 14
     assert item["receive_address"]
@@ -434,11 +436,51 @@ def test_approve_makes_the_offer_rehearses_and_settles_once(forge_daemon):
 def test_execution_refuses_below_the_approved_minimum(forge_daemon):
     d, fake, router = forge_daemon
     qid = _queued(d, router)
-    router.sized = 549
+    router.sized = 587
     out = d.rt_queue_approve({"queue_id": qid}, "human")
     assert out["ok"] is False and "below the approved minimum" in out["error"]
     assert fake.made == [] and router.settles == []
     assert d._forge_open_offers() == {}
+
+
+def test_a_token_minimum_cannot_loosen_the_quote(forge_daemon):
+    """The requester asks for 1; the offer still has to pay near the quote."""
+    d, fake, router = forge_daemon
+    qid = _queued(d, router, min_amount_out_mojos=1)
+    assert d.queue[qid]["params"]["requested"][0]["amount_mojos"] == 588
+    router.sized = 1
+    out = d.rt_queue_approve({"queue_id": qid}, "human")
+    assert out["ok"] is False and "nothing was signed" in out["error"]
+    assert fake.made == [] and router.settles == []
+    # A requester may be stricter.
+    router.sized = 600
+    qid = _queued(d, router, min_amount_out_mojos=599)
+    assert d.queue[qid]["params"]["requested"][0]["amount_mojos"] == 599
+
+
+def test_an_item_queued_by_an_older_version_is_held_to_its_quote(forge_daemon):
+    d, fake, router = forge_daemon
+    qid = _queued(d, router)
+    p = d.queue[qid]["params"]
+    p["requested"][0]["amount_mojos"] = 1  # what 0.3.3 stored
+    router.sized = 587
+    assert d.rt_queue_approve({"queue_id": qid}, "human")["ok"] is False
+    qid = _queued(d, router)
+    d.queue[qid]["params"]["_forge"].pop("expected_out_mojos")
+    assert "re-request" in d.rt_queue_approve({"queue_id": qid}, "h")["error"]
+    assert fake.made == []
+
+
+def test_quote_drop_setting(forge_daemon):
+    d, _, _ = forge_daemon
+    d.chia_cfg["forge_max_quote_drop_bps"] = 0
+    assert d._forge_floor(601) == 601
+    d.chia_cfg["forge_max_quote_drop_bps"] = 100
+    assert d._forge_floor(601) == 595  # 594.99 rounds up
+    for bad in (-1, 1001, "200", True, None):
+        d.chia_cfg["forge_max_quote_drop_bps"] = bad
+        with pytest.raises(Exception):
+            d._forge_floor(601)
 
 
 def test_execution_refuses_a_router_changed_since_approval(forge_daemon):

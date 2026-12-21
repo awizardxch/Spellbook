@@ -45,7 +45,8 @@ class _Rpc(evm.Rpc):
 
     def call(self, method, params=None):
         fixed = {"eth_chainId": hex(46630), "eth_getTransactionCount": "0x7",
-                 "eth_gasPrice": hex(10 ** 9), "eth_estimateGas": hex(30000)}
+                 # free gas: the caps below count the payments alone
+                 "eth_gasPrice": "0x0", "eth_estimateGas": hex(30000)}
         if method in fixed:
             return fixed[method]
         if method == "eth_sendRawTransaction":

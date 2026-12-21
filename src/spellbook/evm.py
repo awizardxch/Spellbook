@@ -64,6 +64,36 @@ CHAINS = {
 
 TRANSFER_GAS_LIMIT = 21_000
 
+# Most the daemon will pay the network, whatever the RPC answers: (gas price
+# in wei, total fee in wei for one intent, approvals included). Far above
+# normal use; spellbook.json evm.chains.<chain> max_gas_price_wei and
+# max_network_fee_wei replace them.
+_GWEI, _ETH = 10 ** 9, 10 ** 18
+_L2_LIMITS = (10 * _GWEI, _ETH // 100)
+FEE_LIMITS = {
+    "evm-1": (200 * _GWEI, _ETH // 10),
+    "evm-4663": _L2_LIMITS,
+    "evm-8453": _L2_LIMITS,
+    "evm-42161": _L2_LIMITS,
+}
+TESTNET_FEE_LIMITS = (500 * _GWEI, _ETH // 2)
+
+
+def fee_limits(chain: str, entry: dict | None = None) -> tuple:
+    """(max gas price, max fee per intent) in wei for `chain`. Raises on a
+    malformed setting: a limit that cannot be read is not "no limit"."""
+    default = TESTNET_FEE_LIMITS if CHAINS.get(chain, {}).get("testnet") \
+        else FEE_LIMITS.get(chain, _L2_LIMITS)
+    out = []
+    for key, fallback in zip(("max_gas_price_wei", "max_network_fee_wei"),
+                             default):
+        v = (entry or {}).get(key, fallback)
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise EvmError(f"evm.chains.{chain}.{key} must be a positive "
+                           f"integer (wei), got {v!r}")
+        out.append(v)
+    return tuple(out)
+
 
 class EvmError(Exception):
     pass
@@ -359,7 +389,8 @@ def _sign_legacy_to(privkey_bytes: bytes, chain_id: int, nonce: int,
             "tx_hash": "0x" + keccak256(signed).hex(),
             "from": expected, "to": to_label, "value_wei": value_wei,
             "data": "0x" + data.hex(),
-            "nonce": nonce, "chain_id": chain_id}
+            "nonce": nonce, "chain_id": chain_id,
+            "gas_price_wei": gas_price_wei, "gas_limit": gas_limit}
 
 
 def contract_address_from_deploy(sender: str, nonce: int) -> str:
