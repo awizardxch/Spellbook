@@ -1105,8 +1105,15 @@ auto-approve it).
 
 P1 applies to messages too: the daemon **never signs caller-supplied raw
 bytes or digests**. For `typed_data`, pass the object — never a
-precomputed hash — and make sure `domain.chainId` equals the signing
-chain's id (the daemon re-checks at execution and refuses on mismatch).
+precomputed hash. The daemon refuses, at request and again at execution:
+
+- a `domain.chainId` that is not the signing chain's id
+- an `EIP712Domain` type that does not declare both `chainId` (`uint256`)
+  and `verifyingContract` (`address`). A few apps leave one out; their
+  signatures would work on any chain or for any contract, so they are not
+  supported
+- a domain, message or envelope field that `types` does not declare, a key
+  given twice, or a malformed type name
 
 ```bash
 # EIP-191 on Robinhood Chain

@@ -350,6 +350,11 @@ def _e712_encode_value(types: dict, ftype: str, val) -> bytes:
 def _e712_encode_data(types: dict, name: str, data: dict) -> bytes:
     if not isinstance(data, dict):
         raise ValueError(f"EIP-712 struct {name!r} needs an object")
+    undeclared = set(data) - {f["name"] for f in types[name]}
+    if undeclared:
+        raise ValueError(f"EIP-712 struct {name!r} has fields its type does "
+                         f"not declare, so they would not be signed: "
+                         f"{sorted(undeclared)}")
     out = [_e712_type_hash(types, name)]
     for f in types[name]:
         if f["name"] not in data:
@@ -363,13 +368,142 @@ def _e712_hash_struct(types: dict, name: str, data: dict) -> bytes:
     return _keccak256(_e712_encode_data(types, name, data))
 
 
+_E712_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_E712_TYPE_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*(\[[0-9]*\])?")
+_E712_ATOMIC_RE = re.compile(r"address|bool|string|bytes[0-9]*|u?int[0-9]*")
+_E712_DOMAIN_TYPES = {"name": "string", "version": "string",
+                      "chainId": "uint256", "verifyingContract": "address",
+                      "salt": "bytes32"}
+
+
+def parse_typed_data(text: str) -> dict:
+    """The JSON envelope as an object. A key given twice is refused: two
+    readers could each see a different one."""
+    def no_duplicates(pairs):
+        out = dict(pairs)
+        if len(out) != len(pairs):
+            raise ValueError("typed_data names a field twice")
+        return out
+    try:
+        typed = json.loads(text, object_pairs_hook=no_duplicates)
+    except RecursionError:
+        raise ValueError("typed_data is nested too deeply") from None
+    except (json.JSONDecodeError, TypeError) as e:
+        raise ValueError(f"typed_data message is not valid JSON: {e}") from None
+    if not isinstance(typed, dict):
+        raise ValueError("typed_data message must be a JSON object")
+    return typed
+
+
+def _e712_check_types(types: dict) -> None:
+    """Every type reads one way. A name holding a comma or a bracket could
+    spell out another struct's type string inside its own."""
+    for name, fields in types.items():
+        if not _E712_IDENT_RE.fullmatch(name) \
+                or _E712_ATOMIC_RE.fullmatch(name):
+            raise ValueError(f"bad EIP-712 type name {name!r}")
+        if not isinstance(fields, list):
+            raise ValueError(f"EIP-712 type {name!r} must be a field list")
+        seen = set()
+        for f in fields:
+            if not isinstance(f, dict) or set(f) != {"name", "type"} \
+                    or not all(isinstance(v, str) for v in f.values()) \
+                    or not _E712_IDENT_RE.fullmatch(f["name"]) \
+                    or not _E712_TYPE_RE.fullmatch(f["type"]):
+                raise ValueError(f"bad field descriptor in {name!r}")
+            if f["name"] in seen:
+                raise ValueError(f"EIP-712 type {name!r} has two fields "
+                                 f"named {f['name']!r}")
+            seen.add(f["name"])
+
+
+def _e712_check_domain(types: dict) -> None:
+    """The signature must be usable on one chain and one contract only, so
+    both are in the signed domain, not merely beside it."""
+    declared = {f["name"]: f["type"] for f in types["EIP712Domain"]}
+    for name, ftype in declared.items():
+        if _E712_DOMAIN_TYPES.get(name) != ftype:
+            raise ValueError(f"EIP712Domain field {ftype} {name} is not a "
+                             "standard domain field")
+    for name, why in (("chainId", "it would be valid on every chain"),
+                      ("verifyingContract",
+                       "it would be valid for any contract")):
+        if name not in declared:
+            raise ValueError(f"EIP712Domain does not declare {name}: the "
+                             f"signature would not cover it, so {why}")
+
+
+def eip712_fields(typed_data: dict) -> list:
+    """What the signature covers, as [(path, type, value)] leaves of the
+    message, in signing order. Call after eip712_digest accepted it."""
+    types, out = typed_data["types"], []
+
+    def walk(path, ftype, val):
+        m = _E712_ARRAY_RE.match(ftype)
+        if m:
+            if not val:
+                out.append((path, ftype, []))
+            for i, v in enumerate(val):
+                walk(f"{path}[{i}]", m.group(1), v)
+        elif ftype in types:
+            for f in types[ftype]:
+                walk(f"{path}.{f['name']}" if path else f["name"],
+                     f["type"], val[f["name"]])
+        else:
+            out.append((path, ftype, val))
+    walk("", typed_data["primaryType"], typed_data["message"])
+    return out
+
+
+_PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3"
+
+
+def typed_data_warning(typed_data: dict) -> str:
+    """What signing this can do, in words, for the human. Recognizes token
+    permits by name, shape and contract; anything it does not recognize is
+    called an authorization too, never harmless."""
+    leaves = [(p.rsplit(".", 1)[-1].split("[")[0].lower(), t, v)
+              for p, t, v in eip712_fields(typed_data)]
+    names = {n for n, _, _ in leaves}
+    primary = typed_data["primaryType"]
+    contract = typed_data["domain"]["verifyingContract"]
+
+    def pick(ftype, *wanted):
+        # Typed: a string field named "spender" must not write this text.
+        return [v for n, t, v in leaves if n in wanted and
+                t.startswith(ftype)]
+    transfer = "withauthorization" in primary.lower()
+    if not (transfer or "permit" in primary.lower()
+            or names & {"spender", "allowed"}
+            or contract.lower() == _PERMIT2):
+        return ("AUTHORIZATION: a contract or service can act on this "
+                f"signature without asking you again. Approve only if you "
+                f"know what a {primary!r} for {contract} does.")
+    who = ", ".join(map(str, pick(
+        "address", "to" if transfer else "spender"))) or "whoever holds it"
+    amounts = pick("uint", "amount", "value")
+    if True in pick("bool", "allowed") or any(
+            v >= 2 ** 159 or v == 2 ** 96 - 1 for v in amounts):
+        much = "an UNLIMITED amount"
+    else:
+        much = "up to " + ", ".join(map(str, amounts)) + " base units" \
+            if amounts else "tokens"
+    token = ", ".join(map(str, pick("address", "token"))) or contract
+    return (("TOKEN TRANSFER" if transfer else "TOKEN PERMIT")
+            + f": this signature alone lets {who} take {much} of {token} "
+            "from this wallet, with no further approval. It does not count "
+            "toward your caps.")
+
+
 def eip712_digest(typed_data: dict) -> bytes:
     """Full EIP-712 digest for a typed-data envelope.
 
     typed_data has types / primaryType / domain / message. Returns
     keccak256(b"\\x19\\x01" + domainSeparator + hashStruct(message)).
     The digest is built entirely inside this function (P1): callers never
-    pass a pre-computed hash.
+    pass a pre-computed hash. Refused: a domain that does not sign its
+    chainId and verifyingContract, and any field the types do not declare
+    (it would be shown to the human but not signed).
     """
     if not isinstance(typed_data, dict):
         raise ValueError("typed_data must be an object")
@@ -387,12 +521,20 @@ def eip712_digest(typed_data: dict) -> bytes:
         raise ValueError("typed_data types must define EIP712Domain")
     if primary not in types:
         raise ValueError(f"primaryType {primary!r} not in types")
-    if not isinstance(types["EIP712Domain"], list):
-        raise ValueError("EIP712Domain must be a field list")
-    return _keccak256(
-        b"\x19\x01"
-        + _e712_hash_struct(types, "EIP712Domain", domain)
-        + _e712_hash_struct(types, primary, message))
+    if primary == "EIP712Domain":
+        raise ValueError("primaryType must be the message's own type")
+    extra = set(typed_data) - {"types", "primaryType", "domain", "message"}
+    if extra:
+        raise ValueError(f"typed_data has unsigned extra keys {sorted(extra)}")
+    _e712_check_types(types)
+    _e712_check_domain(types)
+    try:
+        return _keccak256(
+            b"\x19\x01"
+            + _e712_hash_struct(types, "EIP712Domain", domain)
+            + _e712_hash_struct(types, primary, message))
+    except RecursionError:
+        raise ValueError("typed_data is nested too deeply") from None
 
 
 def evm_sign_typed_data(privkey_bytes: bytes, typed_data: dict) -> bytes:

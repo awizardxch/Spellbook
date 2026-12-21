@@ -647,7 +647,9 @@ mTLS cert, or submit transactions.
 - Execution re-verifies everything the human approved: the signing identity
   (requested `address` / `public_key` vs the derived chain key — mismatch
   refuses), and for `typed_data` that `domain.chainId` equals the signing
-  chain's id. No velocity is recorded (nothing moved); the signature lands in
+  chain's id. The signed `EIP712Domain` must declare `chainId` and
+  `verifyingContract`; undeclared fields, duplicate keys and malformed type
+  names are refused, at request and at execution. No velocity is recorded (nothing moved); the signature lands in
   the decision ledger next to the approved intent.
 - First consumer: the holder-reward-coin spell's spoof defense
   (`docs/HOLDER_REWARD_COIN.md`) — a collection deployer attests
