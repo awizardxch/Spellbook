@@ -155,7 +155,8 @@ in, the minimum out and the fee; the daemon quotes from its configured
 router, always queues for the human, and on approval Sage builds the offer
 (docs/FORGE_SWAP.md). Optional config, all with defaults:
 `chia.forge_responders`, `chia.forge_offer_ttl_seconds` (600),
-`chia.forge_max_fee_mojos` (0.01 XCH). Mainnet still needs
+`chia.forge_max_fee_mojos` (0.01 XCH), `chia.forge_max_quote_drop_bps`
+(200 = 2%: how far under the quote you approved a swap may sign). Mainnet still needs
 `chia.mainnet_submit_enabled`. Nothing to do unless you trade on the Forge.
 
 `spellbook upgrade --check` (or the MCP tool `spellbook_version`) links

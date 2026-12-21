@@ -118,6 +118,10 @@ from spellbook.seedrole import ALLOW_KEY, SEED_ROLES
 # far below anything worth burning to farmers.
 DEFAULT_MAX_OFFER_FEE_MOJOS = 50_000_000
 
+# How far below the quote the human was shown a forge_swap may still sign, in
+# basis points (200 = 2%), whatever minimum the requester asked for.
+DEFAULT_FORGE_MAX_QUOTE_DROP_BPS = 200
+
 # Upper bound on a forge_swap's fee (chia.forge_max_fee_mojos): 0.01 XCH. A
 # Forge offer pays the network fee for the whole pool settlement, and the node
 # refuses a nonzero fee under 5 mojos per unit of cost, which for a pool spend
@@ -164,6 +168,12 @@ def load_config(config_dir: str) -> dict:
     if isinstance(fmx, bool) or not isinstance(fmx, int) or fmx < 0:
         raise ValueError("chia.forge_max_fee_mojos must be a non-negative "
                          "integer")
+    drop = chia_cfg.get("forge_max_quote_drop_bps",
+                        DEFAULT_FORGE_MAX_QUOTE_DROP_BPS)
+    if isinstance(drop, bool) or not isinstance(drop, int) \
+            or not 0 <= drop <= 1000:
+        raise ValueError("chia.forge_max_quote_drop_bps must be an integer "
+                         "from 0 to 1000")
     ttl = chia_cfg.get("forge_offer_ttl_seconds", 600)
     if isinstance(ttl, bool) or not isinstance(ttl, int) or not 120 <= ttl <= 3600:
         raise ValueError("chia.forge_offer_ttl_seconds must be an integer "

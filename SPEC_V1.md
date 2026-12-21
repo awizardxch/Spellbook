@@ -902,8 +902,11 @@ tooling (approve token), showing
 - **Deploy address verification:** the receipt's `contractAddress` is
   cross-checked against `keccak(RLP([sender, nonce]))[12:]` (CREATE) —
   a mismatch refuses to report an unverified address.
-- **Velocity:** `contract_deploy` moves no asset (gas only) and counts
-  nothing; `contract_call` records its `value_wei` leg (when nonzero) so
+- **Network fees:** every EVM transaction is held to the chain's gas price
+  and per-intent fee limits, and its maximum fee counts toward the native
+  daily cap (see docs/AGENT_ONBOARDING.md).
+- **Velocity:** `contract_deploy` moves no asset, so only its network fee
+  counts; `contract_call` records its `value_wei` leg (when nonzero) so
   the 24h accounting stays honest. `contract_call_view` moves nothing.
 - **View results** are ABI-decoded against the method's `outputs` and
   returned as JSON values (single-output convenience: also under

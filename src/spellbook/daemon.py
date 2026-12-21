@@ -41,7 +41,8 @@ from spellbook import chia_offer, chia_sign
 from spellbook import doctor as doctor_mod
 from spellbook import solana as solana_mod
 from spellbook import version as version_mod
-from spellbook.config import load_config, load_policy
+from spellbook.config import (DEFAULT_FORGE_MAX_QUOTE_DROP_BPS, load_config,
+                              load_policy)
 from spellbook.ledger import Ledger
 from spellbook.policy import evaluate
 from spellbook.seed import header_lines, load_seed
@@ -1079,15 +1080,38 @@ class Daemon:
     # Requests are served one at a time, so one slot is enough.
     _in_flight = None
 
-    def _execute_spend(self, params: dict) -> dict:
+    # Network fees committed during the current execution, and how much more
+    # the chain's daily native cap allows (None = no cap to hold here).
+    _fee_spent = 0
+    _fee_room = None
+
+    def _native_room(self, params: dict):
+        """What the daily native cap leaves for network fees after this
+        intent's own native legs. None when no such cap is set."""
+        chain = params.get("chain")
+        cap = self.policy.daily_velocity_cap.get((chain, "native")) \
+            if chain in evm.CHAINS else None
+        if cap is None:
+            return None
+        own = sum(a for _, asset, a in self._velocity_entries(params)
+                  if asset == "native")
+        return cap - self.spent_last_24h(chain, "native") - own
+
+    def _execute_spend(self, params: dict, by_human: bool = False) -> dict:
         """Run one approved intent; never call a sent payment a failure.
 
         Executors set `_in_flight` when value is handed over and clear it
         only on proof that it did not move. Any other error after that point
         becomes BroadcastUnknown, whatever raised it, so callers count the
         amount toward the caps and tell the human to reconcile.
+
+        by_human: the human approved this very intent. Their approval may
+        exceed the daily cap, so network fees are counted but not refused
+        for it; the per-chain fee limits hold either way.
         """
         self._in_flight = None
+        self._fee_spent = 0
+        self._fee_room = None if by_human else self._native_room(params)
         try:
             return self._dispatch_spend(params)
         except (evm.BroadcastUnknown, chia.BroadcastUnknown,
@@ -1102,17 +1126,59 @@ class Daemon:
                 "have landed; reconcile on-chain before re-requesting") from e
         finally:
             self._in_flight = None
+            self._fee_room = None
+
+    def _evm_check_fee(self, chain: str, signed: dict) -> int:
+        """The most this signed tx can pay the network, or a refusal.
+
+        Reads the signed fields, so no path can skip the limits. The price
+        comes from the RPC and an explicit gas_limit from the requester;
+        neither may spend more than the owner allows.
+        """
+        price, limit = signed["gas_price_wei"], signed["gas_limit"]
+        entry = (self.evm_cfg.get("chains") or {}).get(chain)
+        max_price, max_fee = evm.fee_limits(chain, entry)
+        if price > max_price:
+            raise evm.EvmError(
+                f"gas price {price} wei is over the {chain} limit of "
+                f"{max_price} wei (evm.chains.{chain}.max_gas_price_wei) — "
+                "nothing was sent")
+        fee = price * limit
+        total = self._fee_spent + fee
+        if total > max_fee:
+            raise evm.EvmError(
+                f"network fees of up to {total} wei are over the {chain} "
+                f"limit of {max_fee} wei per intent (evm.chains.{chain}."
+                "max_network_fee_wei) — this transaction was not sent")
+        if self._fee_room is not None and total > self._fee_room:
+            raise evm.EvmError(
+                f"network fees of up to {total} wei would breach the daily "
+                f"native cap on {chain} — this transaction was not sent")
+        return fee
 
     def _evm_broadcast(self, rpc, signed: dict) -> tuple:
-        """evm.send_and_wait, with the in-flight record kept in step."""
+        """evm.send_and_wait, within the fee limits, with the in-flight
+        record kept in step. The fee counts toward the native cap unless the
+        tx was provably never taken: a reverted tx still pays it. It counts
+        at its signed maximum; the RPC's own figure is not trusted."""
+        chain = f"evm-{signed['chain_id']}"
+        fee = self._evm_check_fee(chain, signed)
         prev, self._in_flight = self._in_flight, signed["tx_hash"]
+        taken = True
         try:
             return evm.send_and_wait(rpc, signed)
-        except evm.BroadcastUnknown:
+        except (evm.BroadcastUnknown, evm.TxReverted) as e:
+            if isinstance(e, evm.TxReverted):
+                self._in_flight = prev  # no value moved
             raise
         except evm.EvmError:
-            self._in_flight = prev  # proven not taken, or reverted
+            self._in_flight = prev
+            taken = False  # proven never taken
             raise
+        finally:
+            if taken and fee:
+                self._fee_spent += fee
+                self._record_velocity(chain, "native", fee)
 
     def _dispatch_spend(self, params: dict) -> dict:
         """Build, sign, and broadcast an approved transfer (SPEC §10).
@@ -5387,6 +5453,24 @@ class Daemon:
             ttl = 600
         return max(120, min(ttl, 3600))
 
+    def _forge_floor(self, expected_out) -> int:
+        """The least a swap may ask for, given the quote the human was shown.
+        The requester's own minimum can only be stricter: it comes from the
+        agent, and an offer signed at 1 mojo can be filled by anyone."""
+        if isinstance(expected_out, bool) or not isinstance(expected_out, int) \
+                or expected_out <= 0:
+            raise chia.SageError(
+                "forge_swap: no approved quote to hold this swap to — "
+                "re-request")
+        drop = self.chia_cfg.get("forge_max_quote_drop_bps",
+                                 DEFAULT_FORGE_MAX_QUOTE_DROP_BPS)
+        if isinstance(drop, bool) or not isinstance(drop, int) \
+                or not 0 <= drop <= 1000:
+            raise chia.SageError(
+                "chia.forge_max_quote_drop_bps must be an integer from 0 to "
+                "1000")
+        return -(-expected_out * (10_000 - drop) // 10_000)  # rounded up
+
     def _forge_open_offers(self) -> dict:
         """offer_id -> {chain, give, take, expires} for Forge offers made and not
         proven settled, expired ones dropped."""
@@ -5524,6 +5608,12 @@ class Daemon:
                     "error": f"the best Forge route pays {pick['amount_out']} "
                              f"now, below min_amount_out_mojos {min_out} — "
                              "nothing queued"}
+        # The binding minimum is what the human approves: near the quote, and
+        # never below what the requester asked for.
+        try:
+            floor = max(min_out, self._forge_floor(pick["amount_out"]))
+        except chia.SageError as e:
+            return {"ok": False, "error": str(e)}
         # S2: the requested leg pays THIS wallet's own address.
         try:
             network = chia.NETWORKS[chain]
@@ -5534,7 +5624,7 @@ class Daemon:
             return {"ok": False, "error": str(e)}
         params = {"intent": "forge_swap", "chain": chain,
                   "offered": [{"asset": give, "amount_mojos": amount_in}],
-                  "requested": [{"asset": take, "amount_mojos": min_out}],
+                  "requested": [{"asset": take, "amount_mojos": floor}],
                   "fee_mojos": fee, "purpose": purpose,
                   "receive_address": recv, "_receive_ph": receive_ph.hex(),
                   # What the human is shown beside the bounds: the router in
@@ -5543,6 +5633,7 @@ class Daemon:
                   "_forge": dict(self._forge_display(pick["intent"],
                                                      pick["amount_out"]),
                                  responder=base, network=network,
+                                 requester_min_out_mojos=min_out,
                                  quoted_at=int(time.time()))}
         entries = self._velocity_entries(params)
         return self._run_fund_intent(params, muse_id, entries, "forge_swap")
@@ -5605,6 +5696,10 @@ class Daemon:
         _, take_id = self._forge_asset(take)
         fee = params.get("fee_mojos", 0)
         approved_on = (params.get("_forge") or {}).get("responder")
+        # Checked again here: an item queued by an older version still holds
+        # the requester's own minimum.
+        min_out = max(min_out, self._forge_floor(
+            (params.get("_forge") or {}).get("expected_out_mojos")))
         self._forge_refuse_if_open(chain, give, take)
         try:
             base, pick = self._forge_route(chain, give_id, take_id, amount_in)
@@ -6745,6 +6840,8 @@ class Daemon:
                     "network": forge.get("network"),
                     "quoted_at": forge.get("quoted_at"),
                     "expected_out_mojos": forge.get("expected_out_mojos"),
+                    "requester_min_out_mojos":
+                        forge.get("requester_min_out_mojos"),
                     "price_impact_bps": forge.get("price_impact_bps"),
                     "total_fee_bps": forge.get("total_fee_bps"),
                     "route": forge.get("route"),
@@ -6926,6 +7023,14 @@ class Daemon:
                     # asset — the human approves the strike, not just ids.
                     detail["strike_legs"] = p["_strike"]
                 entry.update(detail)
+            if p.get("chain") in evm.CHAINS:
+                # The most this can cost on top of the amounts above.
+                try:
+                    entry["max_network_fee_wei"] = evm.fee_limits(
+                        p["chain"], (self.evm_cfg.get("chains") or {}).get(
+                            p["chain"]))[1]
+                except evm.EvmError as e:
+                    entry["warning"] = f"{e}; approving this will fail"
             # Every stored field, whatever the intent: a field this method
             # does not know about still reaches the human.
             entry["details"] = _queue_details(p)
@@ -6948,7 +7053,7 @@ class Daemon:
         # the ledger is the crash record for the in-flight window.
         self.ledger.append(muse_id, canon, None, "executing")
         try:
-            ex = self._execute_spend(params)
+            ex = self._execute_spend(params, by_human=True)
         except (evm.BroadcastUnknown, chia.BroadcastUnknown,
                 chia_relay.BroadcastUnknown, solana_mod.BroadcastUnknown) as e:
             ref = (getattr(e, "tx_hash", None) or getattr(e, "signature", None)

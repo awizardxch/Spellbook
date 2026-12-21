@@ -456,8 +456,9 @@ def test_deploy_executes_on_approval(tmp_path, monkeypatch):
     assert qid not in d.queue
     decisions = [row["decision"] for row in d.ledger.read_all()]
     assert "approved-by-human" in decisions
-    # A deploy moves no asset — no velocity leg.
-    assert d.spent_last_24h("evm-46630", "native") == 0
+    # A deploy moves no asset: only its network fee counts.
+    assert d.spent_last_24h("evm-46630", "native") == \
+        1_200_000 * 1_250_000_000
 
 
 def test_call_executes_on_approval_and_records_velocity(tmp_path, monkeypatch):
@@ -468,8 +469,9 @@ def test_call_executes_on_approval_and_records_velocity(tmp_path, monkeypatch):
     assert out["tx_hash"] == _local_hash()
     assert out["block"] == 0x64
     assert out["logs"] == [{"topics": ["0x" + "cc" * 32]}]
-    # The value leg counts toward velocity.
-    assert d.spent_last_24h("evm-46630", "native") == 5000
+    # The value leg and the network fee count toward velocity.
+    assert d.spent_last_24h("evm-46630", "native") == \
+        5000 + 120_000 * 1_250_000_000
 
 
 def test_explicit_gas_limit_used_verbatim(tmp_path, monkeypatch):

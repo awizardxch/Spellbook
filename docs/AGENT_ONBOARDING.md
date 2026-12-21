@@ -975,6 +975,14 @@ holds a single asset.
    fee`). Every EVM submission prices through the buffered
    `_evm_gas_price()` (`EVM_GAS_PRICE_BUMP_BPS`) — never bypass it with
    a raw `eth_gasPrice`.
+9. **Network fees are limited and counted.** The daemon refuses a gas price
+   or a total fee per intent (approvals included) over the chain's limit:
+   200 gwei and 0.1 ETH on Ethereum, 10 gwei and 0.01 ETH on the L2s, 500
+   gwei and 0.5 ETH on testnets. The human can change them in
+   `spellbook.json`: `evm.chains.<chain>.max_gas_price_wei` and
+   `max_network_fee_wei`. Every fee counts toward the chain's native daily
+   cap at its signed maximum (gas price x gas limit), reverted transactions
+   included, so leave room for fees when you set a cap.
 
 ### The mainnet swap runbook — decided 2026-09-24
 
