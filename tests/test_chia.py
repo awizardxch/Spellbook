@@ -432,7 +432,8 @@ def test_daemon_chia_request_spend_end_to_end(tmp_path, monkeypatch):
     same shape as the EVM one."""
     d, _ = _daemon_with_seed(tmp_path, monkeypatch)
     from spellbook.policy import Policy
-    d.policy = Policy(auto_approve_below={("chia-testnet", "native"): 2_000_000})
+    d.policy = Policy(auto_approve_below={("chia-testnet", "native"): 2_000_000},
+        daily_velocity_cap={("chia-testnet", "native"): 10**40})
     fake = _FakeSage("x")
     monkeypatch.setattr(chia, "SageRpc", lambda *a, **k: fake)
     resp = d.rt_request_spend(_spend_params(), "muse_test")
@@ -496,7 +497,8 @@ def test_wait_for_outgoing_timeout_is_broadcast_unknown():
 def test_daemon_chia_broadcast_unknown_ledgers_reference(tmp_path, monkeypatch):
     d, _ = _daemon_with_seed(tmp_path, monkeypatch)
     from spellbook.policy import Policy
-    d.policy = Policy(auto_approve_below={("chia-testnet", "native"): 2_000_000})
+    d.policy = Policy(auto_approve_below={("chia-testnet", "native"): 2_000_000},
+        daily_velocity_cap={("chia-testnet", "native"): 10**40})
     fake = _FakeSage("x")
     monkeypatch.setattr(chia, "SageRpc", lambda *a, **k: fake)
     monkeypatch.setattr(

@@ -71,7 +71,8 @@ DEST = str(solana_mod.keypair_from_seed(bytes(32)).pubkey())  # valid base58 add
 
 
 def _auto_policy():
-    return {"auto_approve_below": {f"{DEVNET}:SOL": 10 ** 12}}
+    return {"auto_approve_below": {f"{DEVNET}:SOL": 10 ** 12},
+        "daily_velocity_cap": {f"{DEVNET}:SOL": 10**40}}
 
 
 # ---------------------------------------------------------------- addresses
@@ -140,7 +141,8 @@ def test_bad_network_config_fails_closed():
 
 def test_mainnet_gate_without_flag():
     d, tmp, req_token, _ = make_daemon(
-        policy={"auto_approve_below": {f"{MAINNET}:SOL": 10 ** 12}},
+        policy={"auto_approve_below": {f"{MAINNET}:SOL": 10 ** 12},
+        "daily_velocity_cap": {f"{MAINNET}:SOL": 10**40}},
         solana_cfg={"network": "mainnet-beta"})
     resp = req(d, req_token, "request_spend",
                {"chain": MAINNET, "destination": DEST, "asset": "SOL",
@@ -172,7 +174,8 @@ def test_kdf_mode_uses_kdf_seed():
 
 def test_wei_on_solana_refused():
     d, tmp, req_token, _ = make_daemon(policy={
-        "auto_approve_below": {f"{DEVNET}:native": 10 ** 12}})
+        "auto_approve_below": {f"{DEVNET}:native": 10 ** 12},
+        "daily_velocity_cap": {f"{DEVNET}:native": 10**40}})
     resp = req(d, req_token, "request_spend",
                {"chain": DEVNET, "destination": DEST,
                 "amount_wei": 1000, "purpose": "t"})
@@ -237,7 +240,8 @@ def test_policy_cap_denies():
 def test_policy_queues_above_threshold_and_approves_below():
     d, tmp, req_token, app_token = make_daemon(policy={
         "approval_threshold": {f"{DEVNET}:SOL": 500},
-        "auto_approve_below": {f"{DEVNET}:SOL": 100}},
+        "auto_approve_below": {f"{DEVNET}:SOL": 100},
+        "daily_velocity_cap": {f"{DEVNET}:SOL": 10**40}},
         solana_cfg={"rpc_url": "http://127.0.0.1:1/"})
     q = req(d, req_token, "request_spend",
             {"chain": DEVNET, "destination": DEST, "asset": "SOL",

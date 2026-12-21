@@ -154,7 +154,8 @@ def _permissive_policy(extra_keys=()):
     auto = {(CHAIN, "native"): 10 ** 12, (CHAIN, CAT): 10 ** 12}
     for k in extra_keys:
         auto[(CHAIN, k)] = 10 ** 12
-    return Policy(auto_approve_below=auto)
+    return Policy(auto_approve_below=auto,
+                  daily_velocity_cap={k: 10 ** 40 for k in auto})
 
 
 @pytest.mark.parametrize("intent,extra", [
@@ -187,7 +188,8 @@ def test_these_intents_queue_even_when_policy_would_approve(tmp_path,
 def test_caps_still_deny_an_always_queued_intent(tmp_path, monkeypatch):
     d = _bare_daemon(tmp_path, Policy(
         per_spend_cap={(CHAIN, "native"): 1_000_000},
-        auto_approve_below={(CHAIN, "native"): 1_000_000}))
+        auto_approve_below={(CHAIN, "native"): 1_000_000},
+        daily_velocity_cap={(CHAIN, "native"): 10**40}))
     params = {"intent": "option_exercise", "chain": CHAIN, "fee_mojos": 0,
               "option_ids": [OPT1],
               "_strike": [{"asset": "native", "amount_mojos": 5_000_000}]}

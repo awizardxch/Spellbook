@@ -674,10 +674,16 @@ below; the daemon enforces whatever is configured, nothing more.
 - `per_spend_cap` per chain/asset — any request above is denied outright
 - `approval_threshold` per chain/asset — requests above auto-approve level but
   below the cap are queued for the human (1-of-1 approval, D9)
-- `auto_approve_below` — small spends execute immediately
-- `daily_velocity_cap` per chain — rolling 24h sum; breaching denies until window clears
-- `destination_allowlist` (optional) — when set, non-allowlisted destinations
-  above the auto-approve level are denied rather than queued
+- `auto_approve_below` — small spends execute immediately, only for an asset
+  with a `daily_velocity_cap`; otherwise they queue
+- `daily_velocity_cap` per chain/asset — rolling 24h sum; breaching denies until window clears
+- `destination_allowlist` (optional) — when set, any other destination is
+  denied, whatever the amount
+- Both caps are checked again at `queue_approve`. A request over one is
+  refused and stays queued; a human raises the cap to let it through.
+- `policy.json` is validated at start: an unknown setting, a key no request
+  can match, a duplicate or a non-integer amount refuses to start. An asset
+  has one key however it is spelled (hex case, Solana `native` = `SOL`).
 - All amounts in base units (mojos / wei).
 - **What policy counts for offers (Chia).** Policy judges one entry per
   (chain, asset), summed over everything the wallet gives up: offer legs
@@ -907,8 +913,7 @@ tooling (approve token), showing
 - **Network fees:** every EVM transaction is held to the chain's gas price
   and per-intent fee limits, and its maximum fee counts toward the native
   daily cap (see docs/AGENT_ONBOARDING.md).
-- **Velocity:** `contract_deploy` moves no asset, so only its network fee
-  counts; `contract_call` records its `value_wei` leg (when nonzero) so
+- **Velocity:** `contract_deploy` and `contract_call` each record their `value_wei` leg (when nonzero) so
   the 24h accounting stays honest. `contract_call_view` moves nothing.
 - **View results** are ABI-decoded against the method's `outputs` and
   returned as JSON values (single-output convenience: also under

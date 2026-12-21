@@ -119,7 +119,7 @@ def _make_daemon_with_chia_cfg(tmp_path, monkeypatch, chia_cfg):
         "labels": ["default"],
         "chia": chia_cfg,
     }))
-    _write(os.path.join(cfgdir, "policy.json"), json.dumps({"allowed_request_uids": [os.getuid()], "allowed_approve_uids": [os.getuid()], }))
+    _write(os.path.join(cfgdir, "policy.json"), json.dumps({}))
     _write(os.path.join(cfgdir, "ledger.jsonl"), "")
     created = []
     behaviors = {}
@@ -506,6 +506,7 @@ class TestAuditFixes20260921:
         dest_addr = chia_sign.address_for_puzzle_hash(dest_ph, "txch")
         spend = 500_000_000_000
         d.policy.auto_approve_below[("chia-testnet", "native")] = spend
+        d.policy.daily_velocity_cap[("chia-testnet", "native")] = spend
         fake.broadcast_expected_txid = "00" * 32
         assert d.spent_last_24h("chia-testnet", "native") == 0
         out = d.rt_request_spend({

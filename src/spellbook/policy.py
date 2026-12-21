@@ -27,32 +27,62 @@ class Decision:
     reason: str = ""
 
 
+def policy_key(chain: str, asset: str) -> tuple:
+    """The one key an asset is limited under, however a request spells it.
+    Hex ids and addresses are case-insensitive, and Solana's coin is "SOL"
+    whether a request says "SOL" or "native": a second spelling must not be
+    a way around a cap."""
+    if chain.startswith("solana-"):
+        return (chain, "SOL" if asset.lower() in ("sol", "native") else asset)
+    return (chain, asset.lower())
+
+
+def over_cap(policy: Policy, chain: str, asset: str, amount: int,
+             spent_last_24h: int) -> str | None:
+    """Why the hard caps forbid this amount, or None. These hold for
+    everything, a human's approval included; raising the cap is the way."""
+    key = policy_key(chain, asset)
+    cap = policy.per_spend_cap.get(key)
+    if cap is not None and amount > cap:
+        return f"amount {amount} exceeds per-spend cap {cap}"
+    vcap = policy.daily_velocity_cap.get(key)
+    if vcap is not None and spent_last_24h + amount > vcap:
+        return (f"daily velocity cap would be breached: {spent_last_24h} "
+                f"spent in 24h + {amount} > {vcap}")
+    return None
+
+
+def _listed(chain: str, destination: str, allow) -> bool:
+    if chain.startswith("evm-"):  # checksum case carries no meaning
+        return destination.lower() in {a.lower() for a in allow}
+    return destination in allow
+
+
 def evaluate(policy: Policy, chain: str, asset: str, amount: int,
              destination: str, spent_last_24h: int) -> Decision:
     """Decide a single plain-transfer spend request (v1 scope: no contract calls)."""
-    key = (chain, asset)
+    key = policy_key(chain, asset)
 
-    cap = policy.per_spend_cap.get(key)
-    if cap is not None and amount > cap:
-        return Decision("denied", f"amount {amount} exceeds per-spend cap {cap}")
-
-    vcap = policy.daily_velocity_cap.get(key)
-    if vcap is not None and spent_last_24h + amount > vcap:
-        return Decision("denied", "daily velocity cap would be breached")
+    refused = over_cap(policy, chain, asset, amount, spent_last_24h)
+    if refused:
+        return Decision("denied", refused)
 
     allow = policy.destination_allowlist.get(key)
     auto = policy.auto_approve_below.get(key)
     threshold = policy.approval_threshold.get(key)
 
-    if allow is not None and destination not in allow:
-        # Non-allowlisted destinations above the auto-approve level are
-        # denied rather than queued (SPEC §4).
-        if auto is None or amount > auto:
-            return Decision("denied", "destination not on allowlist")
+    if allow is not None and not _listed(chain, destination, allow):
+        # Whatever the amount: small payments are no exception (SPEC §4).
+        return Decision("denied", "destination not on allowlist")
 
     # The human lifts the S4 queue by configuring policy: amounts at or
     # below auto_approve_below are approved without human intervention.
+    # Only under a daily cap: without one, small payments have no total.
     if auto is not None and amount <= auto:
+        if key not in policy.daily_velocity_cap:
+            return Decision("queued", "auto_approve_below needs a "
+                            f"daily_velocity_cap for {chain}:{key[1]} — "
+                            "human approval required")
         return Decision("approved",
                         f"amount {amount} at/below auto-approve level {auto}")
 

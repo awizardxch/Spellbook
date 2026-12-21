@@ -183,7 +183,8 @@ def _daemon(tmp_path, monkeypatch, policy_extra=None, rpc_cls=None):
            "allowed_approve_uids": [os.getuid()],
            "evm": {"chains": {"evm-46630": {"enabled": True,
                                             "rpc_url": "http://fake"}}}}
-    policy = {"auto_approve_below": {"evm-46630:native": 10 ** 30}}
+    policy = {"auto_approve_below": {"evm-46630:native": 10 ** 30},
+        "daily_velocity_cap": {"evm-46630:native": 10**40}}
     if policy_extra:
         policy.update(policy_extra)
     for name, data in (("spellbook.json", json.dumps(cfg)),

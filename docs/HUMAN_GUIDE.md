@@ -172,11 +172,23 @@ you're ready, you may opt in to any subset:
 - `per_spend_cap` per chain/asset — requests above it are denied outright.
 - `approval_threshold` per chain/asset — requests above the auto-approve
   line but below the cap wait in your queue.
-- `auto_approve_below` — small spends execute immediately, no queue.
-- `daily_velocity_cap` per chain — rolling 24h sum; breaching denies until
-  the window clears.
-- `destination_allowlist` (optional) — non-allowlisted destinations above
-  the auto line are denied rather than queued.
+- `auto_approve_below` — small spends execute immediately, no queue. It
+  works only for an asset that also has a `daily_velocity_cap`; without
+  one, small spends keep queuing.
+- `daily_velocity_cap` per chain/asset — rolling 24h sum; breaching denies
+  until the window clears. EVM network fees count toward the native cap.
+- `destination_allowlist` (optional) — any other destination is denied,
+  however small the amount.
+
+The two caps also hold when **you** approve. A request that no longer fits
+stays in the queue with a `policy_block` note: wait for the 24h window, or
+raise the cap and restart the daemon.
+
+The daemon refuses to start on a `policy.json` it does not fully
+understand (a misspelled setting or chain, a wrong asset name, the same
+entry twice) and names the entry. Assets are `native` on EVM and Chia,
+`SOL` on Solana, a `0x` token address, or a 64-hex CAT id. Amounts are
+whole numbers in base units.
 
 The queue lifts only when **you** edit `policy.json` yourself on the
 install terminal and restart the daemon — never by the clock alone.

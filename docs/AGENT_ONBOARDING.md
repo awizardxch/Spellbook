@@ -292,7 +292,8 @@ Exactly one amount kwarg per call: `amount_lamports` for Solana
 lamports. Policy keys in `policy.json` are `chain:asset` pairs —
 `"solana-devnet:SOL"` / `"solana-mainnet:SOL"` — wired into the same
 per-spend cap / 24h velocity / queue-above-threshold ladder as every
-other chain.
+other chain. An approval can be refused with `still_queued: true` when the
+request no longer fits a cap: tell your human, and do not request it again.
 
 ## 6. Paper-backup model (two mnemonic sets)
 

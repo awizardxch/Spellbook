@@ -252,7 +252,8 @@ def test_rt_typed_data_message_shape(tmp_path, monkeypatch):
 def test_rt_message_sign_still_always_queues(tmp_path, monkeypatch):
     d, _ = _daemon_with_seed(tmp_path, monkeypatch)
     # Even a permissive auto-approve policy must not execute signing.
-    d.policy = Policy(auto_approve_below={("evm-4663", "native"): 10**30})
+    d.policy = Policy(auto_approve_below={("evm-4663", "native"): 10**30},
+        daily_velocity_cap={("evm-4663", "native"): 10**40})
     r = _req(d, "evm-4663", "hi", "personal")
     assert r["ok"] is True and r["decision"] == "queued"
     shown = {q["queue_id"]: q for q in d._decoded_queue()}

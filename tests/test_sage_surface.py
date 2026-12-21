@@ -599,7 +599,8 @@ def test_rt_message_sign_always_queues_and_validates(tmp_path, monkeypatch):
     d, fake = _surface_daemon(tmp_path, monkeypatch)
     from spellbook.policy import Policy
     # Even a permissive auto-approve policy must not execute signing.
-    d.policy = Policy(auto_approve_below={("chia-testnet", "native"): 10**12})
+    d.policy = Policy(auto_approve_below={("chia-testnet", "native"): 10**12},
+        daily_velocity_cap={("chia-testnet", "native"): 10**40})
     resp = d.rt_message_sign({"chain": "chia-testnet", "message": "hi",
                               "address": "txch1a", "purpose": "t"}, "m")
     assert resp["ok"] is True and resp["decision"] == "queued"
