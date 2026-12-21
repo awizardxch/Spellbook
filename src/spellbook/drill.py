@@ -30,6 +30,15 @@ def _write(path, data, mode=0o600):
     os.chmod(path, mode)
 
 
+def _write_config(tmp, **extra):
+    """A throwaway daemon's spellbook.json. The daemon answers only the OS
+    users its config names, and here one user plays both roles."""
+    _write(os.path.join(tmp, "spellbook.json"), json.dumps({
+        "seed_path": os.path.join(tmp, "seed.key"),
+        "allowed_request_uids": [os.getuid()],
+        "allowed_approve_uids": [os.getuid()], **extra}))
+
+
 def phase_kdf(vectors_path):
     """Phase A: the installed daemon's KDF reproduces every vector."""
     vectors = json.load(open(vectors_path))["vectors"]
@@ -84,7 +93,7 @@ def phase_daemon():
     _write(os.path.join(tmp, "request.token"), req_token)
     _write(os.path.join(tmp, "approve.token"), app_token)
     _write(os.path.join(tmp, "seed.key"), generate_entropy().hex())
-    _write(os.path.join(tmp, "spellbook.json"), json.dumps({"seed_path": os.path.join(tmp, "seed.key")}))
+    _write_config(tmp)
     _write(os.path.join(tmp, "policy.json"), json.dumps({
         "approval_threshold": {"evm-4663:native": 100},
     }))
@@ -181,11 +190,8 @@ def phase_onchain_testnet():
     _write(os.path.join(tmp, "request.token"), req_token)
     _write(os.path.join(tmp, "approve.token"), app_token)
     _write(os.path.join(tmp, "seed.key"), seed_hex)
-    _write(os.path.join(tmp, "spellbook.json"), json.dumps({
-        "seed_path": os.path.join(tmp, "seed.key"),
-        "evm": {"chains": {ONCHAIN_CHAIN:
-                            {"rpc_url": ONCHAIN_RPC, "enabled": True}}},
-    }))
+    _write_config(tmp, evm={"chains": {
+        ONCHAIN_CHAIN: {"rpc_url": ONCHAIN_RPC, "enabled": True}}})
     unit = 10 ** 15  # 0.001 test ETH, in wei
     _write(os.path.join(tmp, "policy.json"), json.dumps({
         "auto_approve_below": {f"{ONCHAIN_CHAIN}:native": unit // 10},
