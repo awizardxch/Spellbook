@@ -210,6 +210,37 @@ export const CHAINS: ChainConfig[] = [
     color: "#60a5fa",
   },
   {
+    id: "arbitrum-mainnet",
+    networkId: "arbitrum",
+    networkLabel: "Arbitrum",
+    env: "mainnet",
+    kind: "evm",
+    chainId: 42161,
+    rpcUrl: "https://arb1.arbitrum.io/rpc",
+    address: "",
+    unit: "ETH",
+    decimals: 18,
+    detail: "EVM · Arbitrum One · Chain 42161 · Mainnet",
+    color: "#28a0f0",
+    tokens: [
+      { address: "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1" }, // WETH
+    ],
+  },
+  {
+    id: "arbitrum-testnet",
+    networkId: "arbitrum",
+    networkLabel: "Arbitrum",
+    env: "testnet",
+    kind: "evm",
+    chainId: 421614,
+    rpcUrl: "https://sepolia-rollup.arbitrum.io/rpc",
+    address: EVM_ADDRESS,
+    unit: "ETH",
+    decimals: 18,
+    detail: "EVM · Arbitrum Sepolia · Chain 421614 · Testnet",
+    color: "#28a0f0",
+  },
+  {
     id: "ethereum-mainnet",
     networkId: "ethereum",
     networkLabel: "Ethereum L1",
@@ -289,7 +320,7 @@ export const CHAINS: ChainConfig[] = [
   },
 ];
 
-/** The five networks, each as its [mainnet, testnet] pair, in display order. */
+/** The networks, each as its [mainnet, testnet] pair, in display order. */
 export const NETWORKS: { id: string; label: string; chains: ChainConfig[] }[] =
   (() => {
     const order: string[] = [];
