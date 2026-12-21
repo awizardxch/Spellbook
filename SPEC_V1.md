@@ -757,11 +757,13 @@ tooling (approve token), showing
     Universal Router versions the Trading API may return); Base's
     UniversalRouter v1.2 is not accepted. Every other chain is refused.
     The 0x Settler (the AllowanceHolder's inner target) rotates and is
-    not pinned; the decode requires only that it is none of the tokens,
-    the wallet or the holder. Closing that gap means pinning
-    `ownerOf(2)` (feature 2, taker-submitted) on the Settler registry
-    `0x00000000000004533Fe15556B1E086BB1A72cEae` (`dex.SETTLER_REGISTRY`),
-    which needs an eth_call the daemon does not make yet.
+    not pinned. At execution, before any approval, the daemon requires it
+    to be `ownerOf(2)` or `prev(2)` (feature 2, taker-submitted; the
+    current and the previous Settler) on 0x's registry
+    `0x00000000000004533Fe15556B1E086BB1A72cEae` (`dex.SETTLER_REGISTRY`).
+    A reverting `ownerOf` (0x paused it), an unreadable registry or a
+    chain without one is a refusal. The answer is only as honest as the
+    chain's configured RPC.
     The operator may add or replace pins with
     `dex.pinned_contracts: {"<chain id>": {"<role>": "0x…"}}` in
     spellbook.json; each override is logged at startup and labeled as

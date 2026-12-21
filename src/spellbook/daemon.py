@@ -234,6 +234,47 @@ def _evm_gas_price(rpc) -> int:
     """Node gas price plus headroom — the single choke point for EVM submissions."""
     return rpc.gas_price_wei() * (10_000 + EVM_GAS_PRICE_BUMP_BPS) // 10_000
 
+
+def _require_genuine_settler(rpc, settler) -> None:
+    """Refuse a 0x swap whose inner contract is not one of 0x's own.
+
+    The recipient and minimum out decoded from the quote bind only if the
+    contract that reads them is a real Settler; any other can take the sell
+    amount and ignore both. Accepted: the registry's current taker-submitted
+    Settler, or the one before it. Anything unclear is a refusal.
+    """
+    def ask(call):
+        raw = rpc.eth_call(dex_mod.SETTLER_REGISTRY, call)
+        if not (isinstance(raw, str)
+                and re.fullmatch(r"0x0{24}[0-9a-fA-F]{40}", raw)
+                and int(raw, 16)):
+            raise evm.EvmError(
+                "0x's Settler registry gave no address on this chain — "
+                "cannot verify the swap contract, nothing was signed")
+        return "0x" + raw[-40:].lower()
+
+    if not (isinstance(settler, str) and evm.is_address(settler)):
+        raise evm.EvmError("0x swap names no Settler — refusing")
+    want = settler.lower()
+    try:
+        current = ask(dex_mod.SETTLER_OWNER_OF_CALL)
+    except evm.RpcErrorReply as e:
+        # A revert means 0x paused it: the previous one is no fallback.
+        raise evm.EvmError(
+            "0x's Settler registry refused the lookup (0x may have paused "
+            f"swaps) — nothing was signed: {e}") from e
+    if want == current:
+        return
+    try:
+        previous = ask(dex_mod.SETTLER_PREV_CALL)
+    except evm.RpcErrorReply:
+        previous = None  # there is no earlier one
+    if want != previous:
+        raise evm.EvmError(
+            f"swap contract {want} is not a 0x Settler: 0x's registry lists "
+            f"{current} and before it {previous} — nothing was signed")
+
+
 # Wallet-local metadata routes: direct (no queue, no chain, no funds).
 # Each has an explicit schema — S13 rejects anything else.
 OFFER_IMPORT_FIELDS = {"intent", "chain", "offer"}
@@ -1444,6 +1485,8 @@ class Daemon:
              "max_slippage_bps": params["max_slippage_bps"],
              "pin_overrides": pins},
             quote)
+        if plan["decoded"]["target_role"] == dex_mod.PIN_ALLOWANCE_HOLDER:
+            _require_genuine_settler(rpc, plan["decoded"].get("settler"))
         nonce = rpc.nonce(sender)
         gas_price = _evm_gas_price(rpc)
         approve_tx = permit2_tx = None
@@ -4771,6 +4814,9 @@ class Daemon:
                     "accepted_targets": accepted,
                     "selectors": [dex_mod.SELECTOR_NAMES[s] for s in
                                   dex_mod.SWAP_SELECTORS[role]]})
+        if role == dex_mod.PIN_ALLOWANCE_HOLDER:
+            # The inner contract is checked here when the swap executes.
+            out["settler_registry"] = dex_mod.SETTLER_REGISTRY
         if not dex_mod._is_native_token(p.get("sell_token") or ""):
             spender_role = dex_mod.VENUE_APPROVAL_SPENDER[venue]
             try:

@@ -818,8 +818,11 @@ the AllowanceHolder for matcha/cast; for a uniswap token sell, Permit2,
 followed by an exact-amount `Permit2.approve` to the router the decoded
 transaction targets, expiring with the intent. The daemon asks the
 Trading API for the permit as a transaction and never signs an EIP-712
-permit for a swap. The 0x Settler behind the AllowanceHolder rotates and
-is not pinned (it must be none of the tokens, the wallet or the holder).
+permit for a swap. The 0x Settler behind the AllowanceHolder rotates, so
+it is not pinned: before approving or signing, the daemon asks 0x's own
+on-chain registry and refuses any contract that is not the current Settler
+or the one before it. It also refuses while 0x has swaps paused, or when
+the registry cannot be read.
 A queued swap shows `swap_checks` (pinned target, spender, recipient);
 the execution result carries `decoded` (target, selector, tokens,
 amounts, recipient). The operator can pin more contracts in

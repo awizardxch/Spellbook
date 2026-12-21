@@ -238,6 +238,15 @@ def test_daemon_swaps_through_cast_without_a_key(monkeypatch):
         pass
 
     class Rpc:
+        def eth_call(self, to, data):
+            assert to == dex.SETTLER_REGISTRY
+            settler = dex.decode_swap_tx(
+                venue="cast", chain_id=4663, wallet=TAKER,
+                tx={"to": HOLDER, "data": CALLDATA, "value": "1000"},
+                sell_token=dex.NATIVE_SENTINEL, buy_token=TOKEN,
+                sell_amount=1000, min_buy=4900)["settler"]
+            return "0x" + "00" * 12 + settler[2:]
+
         def nonce(self, _):
             raise Stop
 
