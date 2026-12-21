@@ -1776,13 +1776,15 @@ SOURCE_UNISWAP = "uniswap deployments.json a677c0d (2026-09-22)"
 SOURCE_ZEROX = "0x-settler README"
 
 #: 0x Settler deployer/registry, the same address on every chain. Settler
-#: itself rotates and is NOT pinned: the AllowanceHolder decode only
-#: requires its target to be none of the tokens, the wallet or the holder.
-#: Closing that gap means pinning the current taker-submitted Settler as
-#: ``ownerOf(SETTLER_FEATURE_TAKER_SUBMITTED)`` on this registry — an
-#: eth_call, which this module does not make.
+#: itself rotates, so it is not pinned: the daemon asks this registry at
+#: execution (daemon._require_genuine_settler). ownerOf(feature) is the
+#: current Settler and reverts while 0x has it paused; prev(feature) is the
+#: one before it, which 0x's API still uses for a while after a release
+#: (0x-settler README).
 SETTLER_REGISTRY = "0x00000000000004533fe15556b1e086bb1a72ceae"
 SETTLER_FEATURE_TAKER_SUBMITTED = 2
+SETTLER_OWNER_OF_CALL = "0x6352211e" + f"{SETTLER_FEATURE_TAKER_SUBMITTED:064x}"
+SETTLER_PREV_CALL = "0xe2603dc2" + f"{SETTLER_FEATURE_TAKER_SUBMITTED:064x}"
 
 _ALLOWANCE_HOLDER = "0x0000000000001ff3684f28c67538d4d072c22734"
 _PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3"
@@ -2888,6 +2890,7 @@ __all__ += [
     "PIN_ROLES", "PINNED_CONTRACTS", "PINNED_ALTERNATES", "PINNED_SOURCES",
     "SOURCE_UNISWAP", "SOURCE_ZEROX", "UNISWAP_ROLE_CONTRACTS",
     "SETTLER_REGISTRY", "SETTLER_FEATURE_TAKER_SUBMITTED",
+    "SETTLER_OWNER_OF_CALL", "SETTLER_PREV_CALL",
     "VENUE_SWAP_TARGET", "VENUE_APPROVAL_SPENDER",
     "parse_pin_overrides", "pinned_contracts", "pinned_contract",
     "pinned_set", "pin_source", "resolve_pinned", "require_pinned_member",
