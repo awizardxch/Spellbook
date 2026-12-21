@@ -190,6 +190,8 @@ def test_chains_registry_covers_all_supported_networks():
         "evm-46630": (46630, True),
         "evm-8453": (8453, False),
         "evm-84532": (84532, True),
+        "evm-42161": (42161, False),
+        "evm-421614": (421614, True),
     }
     assert set(evm.CHAINS) == set(expect)
     for name, (chain_id, testnet) in expect.items():
