@@ -1784,6 +1784,10 @@ def take_offer(
     maker_offered = {a: sum(c.amount for c in cs_) for a, cs_ in maker_settlement.items()}
     if not maker_offered:
         raise OfferError("offer has no settlement outputs — refusing")
+    if set(maker_offered) != {"native"}:
+        raise OfferError(
+            "offer gives a non-native asset — taking it is not supported on "
+            "the native path; refusing")
     summary = summarize_offer(offer)
     offered_assets = {a for a, _ in summary["offered"]}
     for asset in maker_offered:

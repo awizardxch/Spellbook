@@ -140,6 +140,9 @@ Fixes for problems found in 0.3.4. Upgrade if you run it.
   a relay, 0.3.4 asked api.coinset.org whenever the relay could not answer.
   That shows another service which addresses belong together, so it is now
   off.
+- **The relay transport can sell CATs** (CAT to XCH, and CAT to CAT), not
+  only buy them. Selling looks up each coin's parent at coinset.org, which
+  the relay cannot answer, so it needs `chia.coinset_fallback` set to `true`.
 - **A relay on the wrong network is refused again.**
 - **`forge_status` on the relay transport** calls a swap completed only when
   the block that spent the offer's coins also created the exact payout. An
@@ -149,8 +152,9 @@ Fixes for problems found in 0.3.4. Upgrade if you run it.
 
 **Relay users:** if your relay often has no peers and you relied on
 coinset.org, set `chia.coinset_fallback` to `true` in `spellbook.json` after
-the upgrade and restart the daemon. It is used only while the relay is down
-or has no peers. Without it, those lookups fail until the relay is back.
+the upgrade and restart the daemon. It is used only for selling CATs, and
+while the relay is down or has no peers. Without it, those lookups fail until
+the relay is back.
 
 ### 0.3.4: security fixes, spending limits, seal code
 

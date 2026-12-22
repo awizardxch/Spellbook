@@ -2491,13 +2491,23 @@ class Daemon:
                                   token_provider=token_provider)
         return rpc
 
+    def _coinset_may_answer(self, err: Exception) -> bool:
+        """May a failed relay read go to coinset.org instead? Only when the
+        operator turned it on, and only when the relay is down: a refusal or
+        a wrong network is an answer, not an outage."""
+        from spellbook import chia_relay
+        return (self.chia_cfg.get("coinset_fallback") is True
+                and isinstance(err, chia_relay.RelayDown))
+
     def _read_coins(self, chain: str, puzzle_hashes: list) -> list:
-        """Coin reads: relay first, coinset fallback when it has no peers."""
+        """Coins at these puzzle hashes, from the relay."""
         from spellbook import chia_relay
         network = chia.NETWORKS[chain]
         try:
             return self._chia_relay_rpc(network).coins(puzzle_hashes, network)
-        except chia_relay.RelayError:
+        except chia_relay.RelayError as e:
+            if not self._coinset_may_answer(e):
+                raise
             return chia_relay.CoinsetReads(network).coins(puzzle_hashes)
 
     def _read_coin_ids(self, chain: str, coin_ids: list) -> dict:
@@ -2505,7 +2515,9 @@ class Daemon:
         network = chia.NETWORKS[chain]
         try:
             return self._chia_relay_rpc(network).coin_ids(coin_ids, network)
-        except chia_relay.RelayError:
+        except chia_relay.RelayError as e:
+            if not self._coinset_may_answer(e):
+                raise
             return chia_relay.CoinsetReads(network).coin_ids(coin_ids)
 
     def _execute_chia_spend_via_relay(self, params: dict) -> dict:
@@ -3032,12 +3044,14 @@ class Daemon:
         rpc = self._chia_relay_rpc(network)
         try:
             st = rpc.status(network)
+        except chia_relay.RelayError as e:
+            if not self._coinset_may_answer(e):
+                raise
+        else:
             if st.get("network") != network:
                 raise chia_relay.RelayError(
                     f"relay network {st.get('network')!r} != expected "
                     f"{network!r} — refusing")
-        except chia_relay.RelayError:
-            pass  # coin reads fall back to coinset; broadcast still relay
         master_sk = self._chia_master_sk(chain)
         puzzle_hashes, index_for_ph = self._own_puzzle_hashes(chain)
         coins = self._read_coins(chain, puzzle_hashes)
@@ -5805,6 +5819,12 @@ class Daemon:
                     "not visible to the relay path — wait for it to "
                     "expire, confirm it with forge_status, or cancel it "
                     "before a relay Forge swap")
+        if (give != "native"
+                and self.chia_cfg.get("coinset_fallback") is not True):
+            raise chia_relay.RelayError(
+                "selling a CAT on the relay path looks up each coin's parent "
+                "at coinset.org, which the relay cannot answer; set "
+                "chia.coinset_fallback to true to allow it — refusing")
         receive_ph_hex = params.get("_receive_ph")
         if not receive_ph_hex:
             raise chia_relay.RelayError(
@@ -5838,14 +5858,6 @@ class Daemon:
         )
         payout_ph = (receive_ph if take == "native" else
                      chia_offer.cat_puzzle_hash(take, receive_ph))
-        # Baseline coin ids at the payout hash, so forge_status can
-        # tell the settlement payout from pre-existing balance/change.
-        try:
-            baseline = [c["coin_id"] for c in
-                        self._read_coins(chain, [payout_ph.hex()])
-                        if c.get("spent_height") is None]
-        except chia_relay.RelayError:
-            baseline = None  # unknown: status proof fails closed
         self._offer_store({
             "offer_id": built.offer_id,
             "offer": built.offer_str,
@@ -5863,7 +5875,6 @@ class Daemon:
             "receive_ph": receive_ph.hex(),
             "payout_asset": take,
             "payout_ph": payout_ph.hex(),
-            "payout_baseline_coin_ids": baseline,
             "cat_payout_ph": (payout_ph.hex() if take != "native"
                               else None),
         })
@@ -6050,11 +6061,14 @@ class Daemon:
         """forge_status for a relay-transport Forge offer.
 
         The wallet's own proof, from the relay alone: the offer is
-        ``completed`` only when (a) every maker coin is spent on chain
-        AND (b) fresh coins at the payout puzzle hash (the receive
-        hash for a native ask, the CAT outer puzzle over it for a CAT
-        ask; baseline coin ids recorded at offer creation excluded)
-        total at least the exact sized ask.  Maker coins spent without that payout
+        ``completed`` only when (a) every maker coin was spent in one
+        block AND (b) that same block created a coin of exactly the
+        sized ask at the payout puzzle hash (the receive hash for a
+        native ask, the CAT outer puzzle over it for a CAT ask).  The
+        maker spends assert
+        that payment, so a settle always puts both in one block; an
+        earlier or later payment to the same address proves nothing.
+        Maker coins spent without that payout
         proof read ``spent_unproven`` and the offer stays open — a
         cancel also spends a maker coin, and spent pool tips alone
         could be another trader's swap.  ``cancelled`` / ``expired``
@@ -6092,44 +6106,24 @@ class Daemon:
                         "error": f"offer {offer_id}: the relay does not know "
                                  f"maker coin {missing[0][:16]}… — cannot "
                                  "prove its status"}
-            spent = [by_id[cid].get("spent_height") is not None
-                     for cid in maker_ids]
+            heights = [by_id[cid].get("spent_height") for cid in maker_ids]
             ask = sum(m for a, m in rec.get("requested") or [])
             payout_ph = rec.get("payout_ph") or rec.get("cat_payout_ph")
-            paid = 0
-            if payout_ph:
-                raw_baseline = rec.get("payout_baseline_coin_ids")
-                baseline = (set(raw_baseline)
-                            if isinstance(raw_baseline, list) else None)
-                payout_coins = [
-                    c for c in self._read_coins(chain, [payout_ph])
-                    if c.get("spent_height") is None]
-                if baseline is not None:
-                    # Only coins that appeared after the offer was made
-                    # count: pre-existing balance at the payout hash is
-                    # not proof (a cancel also spends maker coins).
-                    fresh = [int(c.get("amount_mojos", 0))
-                             for c in payout_coins
-                             if c.get("coin_id") not in baseline]
-                    paid = ask if ask in fresh else sum(fresh)
-                elif "payout_baseline_coin_ids" in rec:
-                    paid = 0  # baseline unknown at creation: no proof
-                else:
-                    # Legacy record (pre-baseline): total-balance proof.
-                    paid = sum(int(c.get("amount_mojos", 0))
-                               for c in payout_coins)
+            paid = False
+            if (payout_ph and ask > 0 and heights[0] is not None
+                    and len(set(heights)) == 1):
+                paid = any(int(c.get("amount_mojos", 0)) == ask
+                           and c.get("created_height") == heights[0]
+                           for c in self._read_coins(chain, [payout_ph]))
         except chia_relay.RelayError as e:
             return {"ok": False, "error": f"offer {offer_id}: {e}"}
-        if all(spent) and paid >= ask and ask > 0:
+        if paid:
             self._offer_mark(offer_id, "completed", {})
             self._forge_mark_settled(offer_id)
             out["confirmed"] = True
             out["offer_status"] = "completed"
             return out
-        if all(spent):
-            out["offer_status"] = "spent_unproven"
-            return out
-        if any(spent):
+        if any(h is not None for h in heights):
             out["offer_status"] = "spent_unproven"
             return out
         expires = int(rec.get("expires_at_second") or 0)
