@@ -53,7 +53,7 @@
     "GET"
    ],
    "path": "/api/holdings",
-   "sha256": "6bd0ddec2f2a33568013dd11598c99cda7eb0632a3a9d5aa8b2a39464adf4799",
+   "sha256": "1484e02b7021f88d1bd9e64af637ce40535c75c525e7975fda34318b3392fdf7",
    "source": "web/app/api/holdings/route.ts"
   },
   {

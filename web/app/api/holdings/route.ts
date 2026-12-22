@@ -496,7 +496,7 @@ async function readChiaCatBalances(
     if (total <= 0) continue;
     rows.push({
       contract: asset.assetId,
-      name: asset.symbol,
+      name: asset.name,
       symbol: asset.symbol,
       decimals: asset.decimals,
       qty: formatDecimalUnits(String(Math.trunc(total)), asset.decimals),
