@@ -1804,7 +1804,8 @@ verify, install locally — per muse, per D1.
 
 - 2026-12-21 — v0.3.5 prepared (not yet released). Fixes to 0.3.4 (PR 132):
   a relay on the wrong network is refused again; coinset.org reads are opt-in
-  (`chia.coinset_fallback`); a relay-transport swap is completed only with
+  (`chia.coinset_fallback`); the relay transport sells CATs too (PR 136),
+  with that setting on; a relay-transport swap is completed only with
   the exact payout in the block that spent the offer's coins; malformed
   requests are refused on Python 3.10/3.11 too; the installer's settings
   check no longer blocks repairing a broken install. Dashboard (PRs 131, 133,

@@ -136,9 +136,10 @@ any of them is refused. What the daemon does with it, in order:
    via `chia_offer` from coin state read off the Chia relay — no Sage
    (and no other service, unless the operator set `chia.coinset_fallback`) —
    with the expiry as a protocol condition on every maker spend and the
-   full offer record stored locally. The relay path builds exactly one
-   shape (native XCH offered, one CAT requested) and refuses the rest;
-   CAT-offered and CAT → XCH swaps stay on Sage. **From this point the
+   full offer record stored locally. The relay path builds
+   XCH to CAT, CAT to XCH and CAT to CAT, one leg each. Selling a CAT needs
+   `chia.coinset_fallback`: the relay cannot supply the parent coin's puzzle;
+   without it, CAT sales stay on Sage. **From this point the
    signed offer can be filled by whoever holds it until it expires**: the
    rehearsal hands it to the router. So the offer is recorded open
    (`forge_open.json`), and a second swap of the same pair is refused until

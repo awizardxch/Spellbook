@@ -31,7 +31,7 @@ from test_daemon_native_offer import _fund_coin, _wallet_ph  # noqa: E402
 from test_forge_swap import _Router, _swap, CAT, FEE, TXID  # noqa: E402
 
 from spellbook import chia_offer, forge as forge_mod  # noqa: E402
-from spellbook.chia_relay import RelayError  # noqa: E402
+from spellbook.chia_relay import RelayError, RelayRpc as _REAL_RELAY_RPC  # noqa: E402
 from spellbook.daemon import Daemon  # noqa: E402
 
 CHAIN = "chia-testnet"
@@ -134,14 +134,15 @@ def _spend_maker_coins(fake, rec):
         by_id[mc["coin_id"]]["spent_height"] = 200
 
 
-def _pay_out(fake, rec, amount):
+def _pay_out(fake, rec, amount, height=200, spent=None):
     fake.coins_list.append({
-        "coin_id": hashlib.sha256(b"payout" + amount.to_bytes(8, "big")).hexdigest(),
+        "coin_id": hashlib.sha256(
+            b"payout" + amount.to_bytes(8, "big") + bytes([height % 256])).hexdigest(),
         "parent_coin_info": "dd" * 32,
         "puzzle_hash": rec["cat_payout_ph"],
         "amount_mojos": amount,
-        "created_height": 200,
-        "spent_height": None,
+        "created_height": height,
+        "spent_height": spent,
     })
 
 
@@ -269,6 +270,157 @@ def test_relay_forge_status_proves_completion_from_the_relay(relay_forge):
     assert d.sage_calls == []
 
 
+@pytest.mark.parametrize("amount,height", [
+    (600, 150), (600, 201), (5000, 200), (599, 200)])
+def test_another_payment_to_the_same_address_proves_nothing(
+        relay_forge, amount, height):
+    d, fake, router = relay_forge
+    _fund(d, fake)
+    out = _queued_and_approved(d, router)
+    st = {"chain": CHAIN, "offer_id": out["offer_id"], "watch": out["watch"]}
+    rec = d._offer_load(out["offer_id"])
+    _pay_out(fake, rec, amount, height)
+    _spend_maker_coins(fake, rec)      # in block 200, by something else
+    res = d.rt_forge_status(st, "m")
+    assert res["confirmed"] is False and res["offer_status"] == "spent_unproven"
+
+
+def test_a_payout_already_spent_on_still_proves_the_swap(relay_forge):
+    d, fake, router = relay_forge
+    _fund(d, fake)
+    out = _queued_and_approved(d, router)
+    rec = d._offer_load(out["offer_id"])
+    _spend_maker_coins(fake, rec)
+    _pay_out(fake, rec, 600, spent=205)
+    res = d.rt_forge_status({"chain": CHAIN, "offer_id": out["offer_id"],
+                             "watch": out["watch"]}, "m")
+    assert res["confirmed"] is True and res["offer_status"] == "completed"
+
+
+# ---------------------------------------------------- relay reads, coinset
+
+class _Coinset:
+    def __init__(self, fake):
+        self.fake, self.calls = fake, 0
+
+    def __call__(self, network):
+        assert network == "testnet11"
+        return self
+
+    def coins(self, phs):
+        self.calls += 1
+        return FakeRelayRpc.coins(self.fake, phs)
+
+    def coin_ids(self, ids):
+        self.calls += 1
+        return FakeRelayRpc.coin_ids(self.fake, ids)
+
+
+def _fail(exc):
+    def f(*a, **k):
+        raise exc
+    return f
+
+
+@pytest.fixture()
+def coinset(relay_forge, monkeypatch):
+    from spellbook import chia_relay
+    c = _Coinset(relay_forge[1])
+    monkeypatch.setattr(chia_relay, "CoinsetReads", c)
+    return c
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_a_relay_on_the_wrong_network_is_always_refused(
+        relay_forge, coinset, fallback):
+    d, fake, router = relay_forge
+    _fund(d, fake)
+    d.chia_cfg["coinset_fallback"] = fallback
+    fake.status = lambda network=None: {"ok": True, "network": "mainnet",
+                                        "peak_height": 1, "peers": []}
+    with pytest.raises(RelayError, match="relay network"):
+        d._native_relay_coins(CHAIN)
+    assert coinset.calls == 0
+
+
+def test_a_relay_that_is_down_is_an_error_unless_the_fallback_is_on(
+        relay_forge, coinset):
+    from spellbook.chia_relay import RelayRefusedDown
+    d, fake, router = relay_forge
+    coin = _fund(d, fake)
+    fake.status = fake.coins = fake.coin_ids = _fail(
+        RelayRefusedDown("no peers connected"))
+    for read in (lambda: d._native_relay_coins(CHAIN),
+                 lambda: d._read_coins(CHAIN, [coin["puzzle_hash"]]),
+                 lambda: d._read_coin_ids(CHAIN, [coin["coin_id"]])):
+        with pytest.raises(RelayError, match="no peers"):
+            read()
+    assert coinset.calls == 0
+    d.chia_cfg["coinset_fallback"] = True
+    assert d._native_relay_coins(CHAIN)[3] == [coin]
+    assert d._read_coin_ids(CHAIN, [coin["coin_id"]])["coins"] == [coin]
+    assert coinset.calls == 2
+
+
+def test_a_refusal_never_goes_to_the_fallback(relay_forge, coinset):
+    from spellbook.chia_relay import RelayRefused
+    d, fake, router = relay_forge
+    d.chia_cfg["coinset_fallback"] = True
+    fake.coins = _fail(RelayRefused("HTTP 401"))
+    with pytest.raises(RelayError, match="401"):
+        d._read_coins(CHAIN, ["aa" * 32])
+    assert coinset.calls == 0
+
+
+@pytest.mark.parametrize("status,text,down,refused", [
+    (503, "no peers connected", True, True), (502, "bad gateway", True, False),
+    (401, "unauthorized", False, True), (429, "slow down", False, True)])
+def test_relay_errors_say_whether_the_relay_is_down(
+        monkeypatch, status, text, down, refused):
+    from spellbook import chia_relay
+
+    class Conn:
+        def connect(self): pass
+        def request(self, *a, **k): pass
+        def close(self): pass
+        def getresponse(self):
+            r = type("R", (), {})()
+            r.status, r.read = status, lambda: text.encode()
+            return r
+    rpc = _REAL_RELAY_RPC("https://relay.example.com", "t" * 32)
+    monkeypatch.setattr(rpc, "_connection", Conn)
+    with pytest.raises(RelayError) as e:
+        rpc.status("testnet11")
+    assert isinstance(e.value, chia_relay.RelayDown) is down
+    assert isinstance(e.value, chia_relay.RelayRefused) is refused
+
+
+def test_the_coinset_lookup_keeps_addresses_off_the_command_line(monkeypatch):
+    import subprocess
+    from spellbook import chia_relay
+    seen = {}
+
+    def run(cmd, **kw):
+        seen.update(cmd=cmd, body=kw["input"])
+        return type("R", (), {"stdout": b'{"success": true, "coin_records": []}'})
+    monkeypatch.setattr(subprocess, "run", run)
+    assert chia_relay.CoinsetReads("testnet11").coins(["ab" * 32]) == []
+    assert "ab" * 32 not in " ".join(seen["cmd"])
+    assert ("ab" * 32).encode() in seen["body"]
+
+
+def test_config_validates_coinset_fallback(tmp_path):
+    from spellbook.config import load_config
+    for value, ok in ((True, True), (False, True), ("yes", False), (1, False)):
+        _write(os.path.join(str(tmp_path), "spellbook.json"),
+               json.dumps({"chia": {"coinset_fallback": value}}))
+        if ok:
+            load_config(str(tmp_path))
+        else:
+            with pytest.raises(ValueError, match="coinset_fallback"):
+                load_config(str(tmp_path))
+
+
 def test_relay_forge_offer_cancels_through_the_native_route(relay_forge):
     d, fake, router = relay_forge
     _fund(d, fake)
@@ -349,6 +501,7 @@ def test_relay_forge_cat_sell_builds_signs_and_settles_once(
     d, fake, router = relay_forge
     _fund(d, fake)               # XCH for the fee
     cat_coin = _fund_cat(fake)   # 1,500 CAT to sell
+    d.chia_cfg["coinset_fallback"] = True
     _mock_lineage(monkeypatch)
     resp = d.rt_forge_swap(_sell_swap(router), "muse")
     assert resp["ok"] is True and resp["decision"] == "queued", resp
@@ -367,8 +520,8 @@ def test_relay_forge_cat_sell_builds_signs_and_settles_once(
     parsed = chia_offer.parse_offer(rec["offer"])
     assert chia_offer.summarize_offer(parsed) == {
         "offered": [(CAT, 1_500)], "requested": [("native", 180_000_000)]}
-    # Status: maker spent alone is not proof; the fresh native payout
-    # coin at the receive hash proves completion (baseline excluded).
+    # Status: maker spent alone is not proof; the exact native payout
+    # created in that block proves completion.
     st = {"chain": CHAIN, "offer_id": out["offer_id"], "watch": out["watch"]}
     _spend_maker_coins(fake, rec)
     res = d.rt_forge_status(st, "m")
@@ -386,11 +539,67 @@ def test_relay_forge_cat_sell_builds_signs_and_settles_once(
     assert res["confirmed"] is True and res["offer_status"] == "completed"
 
 
+def test_relay_forge_cat_sell_needs_the_coinset_setting(
+        relay_forge, coinset):
+    d, fake, router = relay_forge
+    _fund(d, fake)
+    _fund_cat(fake)
+    resp = d.rt_forge_swap(_sell_swap(router), "muse")
+    out = d.rt_queue_approve({"queue_id": resp["queue_id"]}, "human")
+    assert out["ok"] is False and "coinset_fallback" in out["error"]
+    assert coinset.calls == 0
+    assert router.settles == [] and d._offer_list_local() == []
+
+
+@pytest.mark.parametrize("amount,height", [
+    (180_000_000, 150), (180_000_000, 201),
+    (9_000_000_000, 200)])                 # XCH change of a cancel
+def test_other_xch_at_the_address_does_not_prove_a_cat_sale(
+        relay_forge, monkeypatch, amount, height):
+    d, fake, router = relay_forge
+    _fund(d, fake)
+    _fund_cat(fake)
+    d.chia_cfg["coinset_fallback"] = True
+    _mock_lineage(monkeypatch)
+    out = _approve_sale(d, router)
+    rec = d._offer_load(out["offer_id"])
+    _spend_maker_coins(fake, rec)
+    fake.coins_list.append({
+        "coin_id": "5e" * 32, "parent_coin_info": "dd" * 32,
+        "puzzle_hash": rec["payout_ph"], "amount_mojos": amount,
+        "created_height": height, "spent_height": None})
+    res = d.rt_forge_status({"chain": CHAIN, "offer_id": out["offer_id"],
+                             "watch": out["watch"]}, "m")
+    assert res["confirmed"] is False and res["offer_status"] == "spent_unproven"
+
+
+def _approve_sale(d, router):
+    resp = d.rt_forge_swap(_sell_swap(router), "muse")
+    out = d.rt_queue_approve({"queue_id": resp["queue_id"]}, "human")
+    assert out["ok"] is True, out
+    return out
+
+
+def test_an_offer_that_gives_a_cat_is_not_taken_natively(
+        relay_forge, monkeypatch):
+    d, fake, router = relay_forge
+    _fund(d, fake)
+    _fund_cat(fake)
+    d.chia_cfg["coinset_fallback"] = True
+    _mock_lineage(monkeypatch)
+    rec = d._offer_load(_approve_sale(d, router)["offer_id"])
+    with pytest.raises(chia_offer.OfferError, match="gives a non-native"):
+        chia_offer.take_offer(d._chia_master_sk(CHAIN), "testnet11",
+                              chia_offer.parse_offer(rec["offer"]), [], [],
+                              _wallet_ph(0))
+
+
 def test_relay_forge_cat_sell_insufficient_cat_is_clean_refusal(
         relay_forge, monkeypatch):
     d, fake, router = relay_forge
     _fund(d, fake)
     _fund_cat(fake, amount=100)  # cannot cover 1,500
+    d.chia_cfg["coinset_fallback"] = True
     _mock_lineage(monkeypatch)
     resp = d.rt_forge_swap(_sell_swap(router), "muse")
     assert resp["ok"] is True and resp["decision"] == "queued", resp
@@ -404,6 +613,7 @@ def test_relay_forge_cat_sell_cancels_via_cat_coin(relay_forge, monkeypatch):
     d, fake, router = relay_forge
     _fund(d, fake)
     _fund_cat(fake)
+    d.chia_cfg["coinset_fallback"] = True
     _mock_lineage(monkeypatch)
     resp = d.rt_forge_swap(_sell_swap(router), "muse")
     out = d.rt_queue_approve({"queue_id": resp["queue_id"]}, "human")
