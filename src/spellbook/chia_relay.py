@@ -59,9 +59,18 @@ class RelayError(Exception):
     """Any relay API failure — transport, auth, protocol, or relay-side."""
 
 
+class RelayDown(RelayError):
+    """The relay could not be reached or could not serve the request (5xx,
+    no peers). A read may be answered elsewhere; a refusal may not."""
+
+
 class RelayRefused(RelayError):
     """The request provably went nowhere: it was never sent, or the relay
     refused it before handing anything to a peer."""
+
+
+class RelayRefusedDown(RelayRefused, RelayDown):
+    """Both: nothing was sent on, because the relay is down or has no peers."""
 
 
 class BroadcastUnknown(RelayError):
@@ -196,14 +205,14 @@ class RelayRpc:
             conn.connect()
         except Exception as e:
             conn.close()
-            raise RelayRefused(
+            raise RelayRefusedDown(
                 f"relay transport failure on {method} {path}: {e}") from e
         try:
             conn.request(method, path, body=payload, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
         except Exception as e:
-            raise RelayError(
+            raise RelayDown(
                 f"relay transport failure on {method} {path}: {e}") from e
         finally:
             conn.close()
@@ -218,7 +227,9 @@ class RelayRpc:
                        or (resp.status == 503
                            and ("no peers connected" in text
                                 or "not running" in text)))
-            raise (RelayRefused if refused else RelayError)(
+            down = resp.status >= 500
+            raise ((RelayRefusedDown if down else RelayRefused) if refused
+                   else RelayDown if down else RelayError)(
                 f"relay {method} {path} -> HTTP {resp.status}: {text}")
         try:
             return json.loads(raw.decode())
@@ -446,7 +457,8 @@ def _coin_id_hex(parent: str, ph: str, amount: int) -> str:
 
 class CoinsetReads:
     """Read-only coin-state fallback (api.coinset.org) for when the relay
-    has no peers: status/cancel reads stay truthful instead of blind.
+    is down. Used only when the operator set ``chia.coinset_fallback``: it
+    shows a third party which addresses belong together.
     Never broadcasts; coin dicts match the relay's shape."""
 
     def __init__(self, network: str):
@@ -460,7 +472,8 @@ class CoinsetReads:
         try:
             out = subprocess.run(
                 ["curl", "-s", "-m", "30", "-H", "Content-Type: application/json",
-                 "-d", json.dumps(body), f"{self._base}{path}"],
+                 "--data-binary", "@-", f"{self._base}{path}"],
+                input=json.dumps(body).encode(),
                 capture_output=True, timeout=40)
         except Exception as e:
             raise RelayError(f"coinset fallback unreachable: {e}") from e

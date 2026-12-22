@@ -28,7 +28,8 @@ import re
 
 from coincurve import PrivateKey, PublicKey
 from Crypto.Hash import keccak
-from py_ecc.bls.ciphersuites import G2Basic as bls
+
+from spellbook._ecc import G2Basic as bls
 
 from spellbook.kdf import SECP256K1_N, BLS12_381_R
 

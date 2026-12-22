@@ -687,8 +687,8 @@ if [ "$UPGRADE" = "1" ]; then
   PREFLIGHT="$(runuser -u "${SPELLBOOK_USER}" -- env "PYTHONPATH=${STAGE}/src" \
     PYTHONDONTWRITEBYTECODE=1 "${VENV}/bin/python" - "$PREFIX" 2>&1 <<'EOF'
 import sys
-from spellbook.config import load_config, load_policy
 try:
+    from spellbook.config import load_config, load_policy
     load_config(sys.argv[1])
     p = load_policy(sys.argv[1])
 except ImportError as e:   # a broken install is what an upgrade repairs
