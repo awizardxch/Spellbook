@@ -123,19 +123,34 @@ the agent verifies the release key itself before installing.
 
 ## Upgrade notes
 
-### Next release: relay checks
+### 0.3.5: relay checks, malformed requests
 
-- **Lookups stay on your Chia relay.** 0.3.4 asked api.coinset.org whenever
-  the relay could not answer, which shows that service which addresses belong
-  together. That is now off. To allow it, set `chia.coinset_fallback` to
-  `true` in `spellbook.json`; it is used only while the relay is down or has
-  no peers. Without it, a relay that is down is an error, as before 0.3.4.
-- **A relay on the wrong network is refused again**, fallback or not.
+Fixes for problems found in 0.3.4. Upgrade if you run it.
+
+- **From 0.3.4:** `spellbook upgrade 0.3.5`, once the release is 24 h old.
+- **From 0.3.2:** go straight to 0.3.5. The human runs, once, as root,
+  `bash install.sh --upgrade 0.3.5` from the verified release. Then do the
+  0.3.4 and 0.3.3 steps below; they apply to you too.
+
+**What changes**
+
+- **A malformed request can no longer stop the daemon** on Python 3.10 or
+  3.11. It is refused like any other bad request.
+- **Lookups stay on your Chia relay.** For XCH offers and Forge swaps through
+  a relay, 0.3.4 asked api.coinset.org whenever the relay could not answer.
+  That shows another service which addresses belong together, so it is now
+  off.
+- **A relay on the wrong network is refused again.**
 - **`forge_status` on the relay transport** calls a swap completed only when
   the block that spent the offer's coins also created the exact payout. An
   older payment to the same address no longer counts.
-- **A malformed request can no longer stop the daemon** on Python 3.10 or
-  3.11. It is refused like any other bad request.
+- **`install.sh --upgrade` can repair an install** whose Python packages no
+  longer load.
+
+**Relay users:** if your relay often has no peers and you relied on
+coinset.org, set `chia.coinset_fallback` to `true` in `spellbook.json` after
+the upgrade and restart the daemon. It is used only while the relay is down
+or has no peers. Without it, those lookups fail until the relay is back.
 
 ### 0.3.4: security fixes, spending limits, seal code
 
