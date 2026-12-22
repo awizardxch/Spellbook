@@ -1187,6 +1187,13 @@ button.dash-netinfo:hover strong {
   background: rgba(148, 163, 184, 0.04);
 }
 
+.dash-nft-img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+  border-radius: 6px;
+}
+
 .dash-nft-name {
   font-weight: 600;
 }

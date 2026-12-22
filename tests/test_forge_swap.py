@@ -65,6 +65,9 @@ class _Router:
         self.reads = []
         self.sized = 600           # what /size says a wallet-built offer asks for
         self.sizes = []            # bodies POSTed to /size
+        self.holding = []          # wallet keys holding a listed NFT
+        self.proofs = []           # fee proofs registered, in order
+        self.proof_error = None    # what a registration is refused with
         self.size_answer = None    # a fixed (malformed) /size answer, or a ForgeError
         self.status_answer = {"success": True, "confirmed": True,
                               "proof": "pre-trade tips spent", "pools": []}
@@ -75,8 +78,20 @@ class _Router:
             return {"success": True, "network": self.network, "markets": []}
         if url.endswith("/api/v1/agent/quote"):
             return {"success": True, "quotes": list(self.quotes)}
+        if url.endswith("/api/fee-rate"):
+            if body["action"] == "holdings":
+                return {"success": True, "keys": (
+                    self.holding(body["keys"]) if callable(self.holding)
+                    else list(self.holding))}
+            assert body["action"] == "register"
+            if self.proof_error:
+                raise forge_mod.ForgeError(self.proof_error)
+            self.proofs.append(body["proof"])
+            return {"success": True, "ok": True}
         if url.endswith("/api/v1/agent/size"):
             self.sizes.append(body)
+            if self.holding and not self.proofs and not body.get("accept_unproven_rate"):
+                raise forge_mod.ForgeError("these addresses claim the NFT rate; prove it")
             if isinstance(self.size_answer, BaseException):
                 raise self.size_answer
             if self.size_answer is not None:
@@ -401,9 +416,87 @@ def test_the_fee_is_priced_at_the_wallets_own_rate(forge_daemon):
     _queued(d, router)
     own = d._forge_rate_addresses("chia-testnet")
     assert own and all(a.startswith("txch1") for a in own)
+    # Standard addresses only: a proof cannot cover a legacy one.
+    from spellbook import chia_sign
+    assert [chia_sign.puzzle_hash_for_address(a).hex() for a in own] == \
+        d._own_puzzle_hashes("chia-testnet")[0][:len(own)]
+    assert len(own) * 2 == len(d._own_puzzle_hashes("chia-testnet")[0])
     quote_body = next(b for m, u, b in router.reads if u.endswith("/api/v1/agent/quote"))
     assert quote_body["addresses"] == own
     assert router.sizes[-1]["addresses"] == own
+
+
+def _verified(proof, network="testnet11"):
+    """The checks the router's verify_proof makes (forge-ui forge_fee_identity.py)."""
+    import hashlib
+    from blspy import AugSchemeMPL, G1Element, G2Element
+    from spellbook import chia_sign
+
+    def digest(items):
+        return hashlib.sha256(",".join(sorted(items)).encode()).hexdigest()
+    fields = dict(line.split(":", 1) for line in proof["message"].splitlines()
+                  if ":" in line)
+    assert proof["message"].startswith("The Forge - fee rate\n")
+    assert fields["Network"].strip() == network
+    assert fields["Keys"].strip() == digest(proof["keys"])
+    assert fields["Payers"].strip() == digest(proof["payers"])
+    signed = chia_sign.sha256tree(
+        (b"Chia Signed Message", proof["message"].encode()))
+    return AugSchemeMPL.aggregate_verify(
+        [G1Element.from_bytes(bytes.fromhex(k)) for k in proof["keys"]],
+        [signed] * len(proof["keys"]),
+        G2Element.from_bytes(bytes.fromhex(proof["signature"])))
+
+
+def test_an_nft_holder_proves_its_rate_only_after_approval(forge_daemon):
+    d, fake, router = forge_daemon
+    router.holding = lambda keys: [keys[3], keys[0]]
+    qid = _queued(d, router)
+    assert router.proofs == [], "nothing is signed for an unapproved swap"
+    assert router.sizes[-1]["accept_unproven_rate"] is True
+    out = d.rt_queue_approve({"queue_id": qid}, "human")
+    assert out["ok"] is True, out
+    assert len(router.proofs) == 1
+    proof = router.proofs[0]
+    assert proof["scheme"] == "chip0002" and _verified(proof)
+    # It vouches for every address the offer can spend from, and the keys are
+    # the ones behind the wallet's own addresses.
+    own, index = d._own_puzzle_hashes("chia-testnet")
+    assert proof["payers"] == own
+    from spellbook import chia_sign
+    assert [index[chia_sign.puzzle_hash_for_synthetic_pk(
+        bytes.fromhex(k)).hex()] for k in proof["keys"]] == [3, 0]
+    expires = proof["message"].rsplit("Expires: ", 1)[1]
+    import calendar
+    left = calendar.timegm(time.strptime(expires, "%Y-%m-%dT%H:%M:%SZ")) - time.time()
+    assert d._forge_offer_ttl() < left <= d._forge_offer_ttl() + 600
+    assert "accept_unproven_rate" not in router.sizes[-1]
+
+
+def test_a_wallet_without_a_discount_signs_no_proof(forge_daemon):
+    d, _, router = forge_daemon
+    out = d.rt_queue_approve({"queue_id": _queued(d, router)}, "human")
+    assert out["ok"] is True, out
+    assert router.proofs == []
+
+
+def test_a_refused_fee_proof_says_so_and_makes_no_offer(forge_daemon):
+    d, fake, router = forge_daemon
+    router.holding = lambda keys: [keys[0]]
+    router.proof_error = "the proof did not verify"
+    out = d.rt_queue_approve({"queue_id": _queued(d, router)}, "human")
+    assert out["ok"] is False
+    assert "fee proof: the proof did not verify" in out["error"]
+    assert "claim the NFT rate" in out["error"]
+    assert fake.made == [] and router.settles == []
+
+
+def test_a_router_cannot_ask_for_a_key_that_is_not_ours(forge_daemon):
+    d, fake, router = forge_daemon
+    router.holding = ["ab" * 48]
+    out = d.rt_queue_approve({"queue_id": _queued(d, router)}, "human")
+    assert out["ok"] is False and "not ours" in out["error"]
+    assert router.proofs == [] and fake.made == []
 
 
 # -------------------------------------------------------------- execution

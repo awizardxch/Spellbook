@@ -5901,35 +5901,78 @@ class Daemon:
                 "route": hops(intent.get("route"))}
 
     def _forge_rate_addresses(self, chain: str) -> list:
-        """This wallet's own addresses, standard derivations first, for the router's
-        fee ladder. Empty (public rate) if the scan is unavailable."""
+        """This wallet's own standard addresses, for the router's fee ladder.
+        Legacy addresses are left out: a fee proof cannot cover one, so an NFT
+        there would only block the swap. Empty (public rate) if the scan is
+        unavailable."""
         try:
             puzzle_hashes, _ = self._own_puzzle_hashes(chain)
         except Exception:  # noqa: BLE001 — pricing falls back to the public rate
             return []
         hrp = chia_sign.ADDRESS_PREFIX[chia.NETWORKS[chain]]
         return [chia_sign.address_for_puzzle_hash(bytes.fromhex(ph), hrp)
-                for ph in puzzle_hashes[:forge_mod.MAX_RATE_ADDRESSES]]
+                for ph in puzzle_hashes[:len(puzzle_hashes) // 2][
+                    :forge_mod.MAX_RATE_ADDRESSES]]
+
+    def _forge_prove_rate(self, chain: str) -> None:
+        """Prove to the configured router which addresses are this wallet's, so
+        an approved swap settles at the fee its NFTs or tokens earn.
+
+        Runs only for a swap the human approved. The text is written here
+        (forge.fee_proof_message), signed as a CHIP-0002 message that cannot
+        authorize a spend, and expires shortly after the swap's offer. Nothing
+        is signed when the wallet earns no discount."""
+        network = chia.NETWORKS[chain]
+        base = forge_mod.responder_for(network, self.chia_cfg)
+        master_sk = self._chia_master_sk(chain)
+        payers, index_for_ph = self._own_puzzle_hashes(chain)
+        index_for_key = {
+            chia_sign.synthetic_pk(chia_sign.wallet_pk(master_sk, i)).hex(): i
+            for i in sorted(set(index_for_ph.values()))}
+        keys = forge_mod.holding_keys(base, list(index_for_key))
+        if not keys:
+            return
+        message = forge_mod.fee_proof_message(
+            network, keys, payers, int(time.time()) + self._forge_offer_ttl() + 600)
+        signature = chia_sign.aggregate_signatures([
+            chia_sign.sign_chip0002_message(
+                chia_sign.synthetic_sk(
+                    chia_sign.wallet_sk(master_sk, index_for_key[k])), message)
+            for k in keys])
+        forge_mod.register_fee_proof(base, message, keys, payers, signature.hex())
 
     def _forge_route(self, chain: str, asset_in: str, asset_out: str,
-                     amount_in: int) -> tuple:
+                     amount_in: int, approved: bool = False) -> tuple:
         """Quote from the configured router and size the best single-pool or
         split route for a wallet-built offer giving exactly amount_in (the
         router's /size: the payout less its fee). Returns (base, pick), where
-        pick["amount_out"] is what the offer would ask for."""
+        pick["amount_out"] is what the offer would ask for.
+
+        A quote for a swap nobody has approved prices the wallet's fee
+        discount on its word; ``approved`` proves it first."""
         network = chia.NETWORKS[chain]
         base = forge_mod.responder_for(network, self.chia_cfg)
         forge_mod.check_network(base, network)
+        errors = []
+        if approved:
+            try:
+                self._forge_prove_rate(chain)
+            except forge_mod.ForgeError as e:
+                # A wallet at the public rate needs no proof; one that does is
+                # refused by the sizing below, and this says why.
+                errors.append(f"fee proof: {e}")
         # The wallet's own addresses (public on chain) price the router fee at the
         # rate the settle lane will charge these coins.
         addresses = self._forge_rate_addresses(chain)
         answer = forge_mod.quote(base, asset_in, asset_out, amount_in, addresses=addresses)
         pick = forge_mod.pick_sized(base, answer, asset_in, asset_out, amount_in,
-                                    addresses=addresses)
+                                    addresses=addresses, preview=not approved,
+                                    errors=errors)
         if pick is None:
             raise forge_mod.ForgeError(
                 "no executable single-pool or split Forge route could be sized "
-                f"for {amount_in} of {asset_in[:12]}… into {asset_out[:12]}…")
+                f"for {amount_in} of {asset_in[:12]}… into {asset_out[:12]}…"
+                + (f" ({'; '.join(dict.fromkeys(errors))[:600]})" if errors else ""))
         return base, pick
 
     def rt_forge_swap(self, p: dict, muse_id: str) -> dict:
@@ -6163,7 +6206,8 @@ class Daemon:
             (params.get("_forge") or {}).get("expected_out_mojos")))
         self._forge_refuse_if_open(chain, give, take)
         try:
-            base, pick = self._forge_route(chain, give_id, take_id, amount_in)
+            base, pick = self._forge_route(chain, give_id, take_id, amount_in,
+                                           approved=True)
         except forge_mod.ForgeError as e:
             raise chia.SageError(f"forge_swap: {e}") from e
         if base != approved_on:
