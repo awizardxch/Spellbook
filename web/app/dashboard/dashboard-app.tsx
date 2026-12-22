@@ -839,7 +839,7 @@ export default function DashboardApp({
                                     ) : (
                                       <span
                                         className="dash-muted"
-                                        title="no price feed for this token"
+                                        title="no reliable price for this token"
                                       >
                                         unpriced
                                       </span>

@@ -14,6 +14,10 @@ export interface ForgeAsset {
   symbol: string;
   name: string;
   decimals: number;
+  /** USD per token and the USD liquidity behind that price. Live only:
+   *  the baked index never carries a price. */
+  priceUsd?: number;
+  liquidityUsd?: number;
 }
 
 export const FORGE_ASSET_INDEX: ForgeAsset[] = [
@@ -76,12 +80,16 @@ const FORGE_MARKETS_URL =
   process.env.NEXT_PUBLIC_FORGE_API_URL ??
   "https://api.forge.awizard.dev/api/v1/agent/markets";
 
-/** Their names and symbols. The markets list has only shortened ids. */
+/** Their names, symbols and prices. The markets list has only shortened ids. */
 const FORGE_TOKENS_URL = "https://api.forge.awizard.dev/api/public/v1/tokens";
 
 const LP_NAME = "Forge LP";
 
-/** One cached read of a mainnet list; [] when it is unavailable. */
+/** A price older than this is not shown. */
+const MAX_PRICE_AGE_MS = 60 * 60 * 1000;
+
+/** One cached read of a mainnet list; [] when it is unavailable. Rows of a
+ *  stale list lose their price and keep their names. */
 async function readForgeList(
   url: string,
   key: "markets" | "tokens"
@@ -95,7 +103,11 @@ async function readForgeList(
     if (!res.ok) return [];
     const data = (await res.json()) as Record<string, unknown>;
     const list = data.network === "mainnet" ? data[key] : null;
-    return Array.isArray(list) ? list : [];
+    if (!Array.isArray(list)) return [];
+    const age = Date.now() - Date.parse(String(data.as_of));
+    return age < MAX_PRICE_AGE_MS
+      ? list
+      : list.map((row) => ({ ...row, price_usd: null }));
   } catch {
     return [];
   }
@@ -109,6 +121,20 @@ function label(value: unknown): string | null {
     .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
     .trim();
   return clean ? Array.from(clean).slice(0, 40).join("") : null;
+}
+
+const positive = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+
+/** What `qty` of a token is worth, or null when the Forge cannot back it.
+ *  A holding worth more than all the liquidity behind its price could never
+ *  be sold for that: a thin pool would let anyone mint a token, send it, and
+ *  inflate the portfolio total. */
+export function forgeUsdValue(asset: ForgeAsset, qty: string): string | null {
+  const { priceUsd, liquidityUsd } = asset;
+  if (!priceUsd || !liquidityUsd) return null;
+  const value = Number(qty) * priceUsd;
+  return value > 0 && value <= liquidityUsd ? value.toFixed(2) : null;
 }
 
 /** Live index: Forge markets merged over the baked index, named by the
@@ -142,6 +168,8 @@ export async function resolveForgeAssets(): Promise<ForgeAsset[]> {
       ...known,
       symbol,
       name: label(t.name) ?? (t.kind === "lp" ? LP_NAME : symbol),
+      priceUsd: positive(t.price_usd),
+      liquidityUsd: positive(t.liquidity_usd),
     });
   }
   return Array.from(byId.values());

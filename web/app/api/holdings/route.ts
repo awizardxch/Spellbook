@@ -28,7 +28,7 @@ import {
   type AgentAddresses,
   type Session,
 } from "@/lib/auth";
-import { catPuzzleHash, resolveForgeAssets } from "@/lib/forge-assets";
+import { catPuzzleHash, forgeUsdValue, resolveForgeAssets } from "@/lib/forge-assets";
 
 export const dynamic = "force-dynamic";
 
@@ -494,13 +494,14 @@ async function readChiaCatBalances(
   for (const asset of assets) {
     const total = mojos.get(asset.assetId) ?? 0;
     if (total <= 0) continue;
+    const qty = formatDecimalUnits(String(Math.trunc(total)), asset.decimals);
     rows.push({
       contract: asset.assetId,
       name: asset.name,
       symbol: asset.symbol,
       decimals: asset.decimals,
-      qty: formatDecimalUnits(String(Math.trunc(total)), asset.decimals),
-      usd: null,
+      qty,
+      usd: forgeUsdValue(asset, qty),
       chartUrl: null,
     });
   }
