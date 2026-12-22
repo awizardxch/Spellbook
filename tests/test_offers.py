@@ -741,5 +741,5 @@ def test_offer_take_native_crafted_offer_refuses_not_raises(tmp_path, monkeypatc
                     "params": {"chain": "chia-testnet", "offer": offer},
                     "muse_id": "m"}, os.getuid())
     assert out["ok"] is False
-    assert "no native settlement output" in out["error"]
+    assert "no settlement output" in out["error"]
     assert d.queue == {}

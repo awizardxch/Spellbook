@@ -5,11 +5,11 @@ puzzles (``chia_rs.run_chia_program``): the standard puzzle and the
 Chia 2.5.2 settlement mod.  A test that passes means the spends are
 consensus-valid by construction.
 
-Scope: offered legs and takes are native XCH only; CAT *requested*
-legs are supported for making (the XCH -> CAT Forge shape) with the
-canonical CAT settlement puzzle.  CAT offered legs, NFT / DID /
-unknown-driver legs and non-canonical CAT puzzles must fail closed
-(OfferError), never execute, and never be reinterpreted as XCH.
+Scope: offered legs may be native XCH and/or CATs (ring spends with
+lineage proofs; eve/TAIL shapes refused); requested legs native XCH
+or CAT.  Takes stay native-only.  NFT / DID / unknown-driver legs and
+non-canonical CAT puzzles must fail closed (OfferError), never
+execute, and never be reinterpreted as XCH.
 
 Reference compatibility (verified byte-for-byte against
 chia-blockchain 2.5.2 during development):
@@ -909,7 +909,7 @@ def crafted_offer_without_settlement_output() -> str:
 def test_crafted_offer_without_settlement_refuses_cleanly():
     offer = crafted_offer_without_settlement_output()
     parsed = parse_offer(offer)  # parses: standard-shaped maker spend
-    with pytest.raises(OfferError, match="no native settlement output"):
+    with pytest.raises(OfferError, match="no settlement output"):
         summarize_offer(parsed)
     with pytest.raises(OfferError):
         take_offer(MASTER, NETWORK, parsed, [xch_input(3, 1_000_000)],
@@ -992,3 +992,175 @@ def test_wrong_index_rejected_for_legacy_coin_too():
     bad = XchInput(inp.parent_coin_info, inp.puzzle_hash, inp.amount, 2)
     with pytest.raises(OfferError, match="not locked"):
         make_basic_offer(xch_inputs=[bad])
+
+
+# ---------------------------------------------------------------------------
+# CAT offered legs (CAT -> XCH / CAT -> CAT rings)
+# ---------------------------------------------------------------------------
+
+LOVE_ASSET = "70" * 32
+LOVE2_ASSET = "71" * 32
+
+
+def cat_input(index: int, amount: int, seed: int, asset: str = LOVE_ASSET):
+    """A CAT coin over the standard inner puzzle at ``index``, whose
+    parent was a CAT settlement coin (lineage inner = OFFER_MOD)."""
+    inner_ph = std_index(index)[1]
+    lineage_parent = bytes([seed]) * 32
+    parent_id = cs.coin_id(
+        lineage_parent, o.cat_puzzle_hash(asset, o.OFFER_MOD_HASH), 500)
+    return o.CatInput(
+        asset=asset,
+        parent_coin_info=parent_id,
+        puzzle_hash=o.cat_puzzle_hash(asset, inner_ph),
+        amount=amount,
+        index=index,
+        lineage_parent_name=lineage_parent,
+        lineage_inner_puzzle_hash=o.OFFER_MOD_HASH,
+        lineage_amount=500,
+    )
+
+
+def ring_announcements(spends):
+    created, asserted = set(), []
+    for spend in spends:
+        for cond in run(spend):
+            opcode, args = o._condition_args(cond)
+            if opcode == 60:  # CREATE_COIN_ANNOUNCEMENT
+                created.add(hashlib.sha256(
+                    spend.coin.coin_id() + args[0]).digest())
+            elif opcode == 61:  # ASSERT_COIN_ANNOUNCEMENT
+                asserted.append(args[0])
+    return created, asserted
+
+
+def test_cat_to_xch_offer_ring_executes():
+    built = make_offer(
+        MASTER, NETWORK,
+        offered=[(LOVE_ASSET, 1_500)],
+        requested=[RequestedPayment("native", std_index(0)[1], 180_000_000)],
+        xch_inputs=[xch_input(0, 10_000_000)],
+        change_ph=std_index(0)[1],
+        fee=1_000_000,
+        expires_at_second=9_999_999_999,
+        cat_inputs=[cat_input(0, 1_000, 2), cat_input(0, 700, 3),
+                    cat_input(0, 300, 4)],
+    )
+    parsed = parse_offer(built.offer_str)
+    assert summarize_offer(parsed) == {
+        "offered": [(LOVE_ASSET, 1_500)],
+        "requested": [("native", 180_000_000)],
+    }
+    # Every spend executes through the real CAT / standard puzzles.
+    all_created = []
+    for spend in parsed.spends:
+        conds = run(spend)
+        all_created.extend(create_coins(conds))
+        expiry = [o._atom_int(args[0]) for op, args in
+                  (o._condition_args(c) for c in conds) if op == 85]
+        assert expiry == [9_999_999_999]
+    # Settlement coin at the CAT settlement hash + CAT change wrapped
+    # over the change inner hash + XCH fee change.
+    assert (o.cat_settlement_puzzle_hash(LOVE_ASSET), 1_500) in all_created
+    assert (o.cat_puzzle_hash(LOVE_ASSET, std_index(0)[1]), 500) in all_created
+    assert (std_index(0)[1], 9_000_000) in all_created
+    # Ring announcements chain: every asserted id was created in-ring.
+    created, asserted = ring_announcements(parsed.spends)
+    assert len(asserted) == 3 and all(a in created for a in asserted)
+    # Notarized requested-payment announcement asserted by a maker spend.
+    settle_ph, msg = o.announcement_for_asset(
+        "native", parsed.nonce,
+        [o.Payment(std_index(0)[1], 180_000_000, [])])
+    assert hashlib.sha256(settle_ph + msg).digest() in \
+        o.assert_announcements_of_spends(parsed.spends)
+    assert_bundle_sigs(parsed.spends, parsed.signature)
+    # Maker metadata carries CAT lineage for status/cancel.
+    cat_makers = [m for m in built.maker_coins if m["asset"] == LOVE_ASSET]
+    assert len(cat_makers) == 3
+    assert all(m["lineage_amount"] == 500 for m in cat_makers)
+
+
+def test_cat_to_cat_offer_executes():
+    built = make_offer(
+        MASTER, NETWORK,
+        offered=[(LOVE_ASSET, 900)],
+        requested=[RequestedPayment(
+            LOVE2_ASSET, std_index(0)[1], 42, memos=[std_index(0)[1]])],
+        xch_inputs=[xch_input(0, 10_000_000)],
+        change_ph=std_index(0)[1],
+        fee=1_000_000,
+        cat_inputs=[cat_input(0, 1_000, 5)],
+    )
+    parsed = parse_offer(built.offer_str)
+    assert summarize_offer(parsed) == {
+        "offered": [(LOVE_ASSET, 900)], "requested": [(LOVE2_ASSET, 42)]}
+    created = []
+    for spend in parsed.spends:
+        created.extend(create_coins(run(spend)))
+    assert (o.cat_settlement_puzzle_hash(LOVE_ASSET), 900) in created
+    assert_bundle_sigs(parsed.spends, parsed.signature)
+
+
+def test_cat_offer_without_xch_inputs_fee_zero():
+    built = make_offer(
+        MASTER, NETWORK,
+        offered=[(LOVE_ASSET, 1_000)],
+        requested=[RequestedPayment("native", std_index(0)[1], 5)],
+        xch_inputs=[],
+        change_ph=std_index(0)[1],
+        fee=0,
+        cat_inputs=[cat_input(0, 1_000, 6)],
+    )
+    parsed = parse_offer(built.offer_str)
+    assert len(parsed.spends) == 1
+    run(parsed.spends[0])
+    assert_bundle_sigs(parsed.spends, parsed.signature)
+
+
+def test_cat_input_fail_closed():
+    good = cat_input(0, 1_000, 7)
+    base = dict(
+        master_sk=MASTER, network_id=NETWORK,
+        offered=[(LOVE_ASSET, 900)],
+        requested=[RequestedPayment("native", std_index(0)[1], 5)],
+        xch_inputs=[], change_ph=std_index(0)[1], fee=0)
+    # Wrong derivation index.
+    bad = o.CatInput(good.asset, good.parent_coin_info, good.puzzle_hash,
+                     good.amount, 1, good.lineage_parent_name,
+                     good.lineage_inner_puzzle_hash, good.lineage_amount)
+    with pytest.raises(OfferError, match="not locked"):
+        make_offer(cat_inputs=[bad], **base)
+    # Lineage proof that does not reconstruct the parent.
+    bad = o.CatInput(good.asset, good.parent_coin_info, good.puzzle_hash,
+                     good.amount, 0, bytes([8]) * 32,
+                     good.lineage_inner_puzzle_hash, good.lineage_amount)
+    with pytest.raises(OfferError, match="lineage"):
+        make_offer(cat_inputs=[bad], **base)
+    # Insufficient CAT coverage.
+    with pytest.raises(OfferError, match="cover"):
+        make_offer(cat_inputs=[cat_input(0, 100, 9)], **base)
+    # CAT inputs with no offered leg.
+    with pytest.raises(OfferError, match="no offered leg"):
+        make_offer(
+            MASTER, NETWORK, offered=[("native", 100)],
+            requested=[RequestedPayment("native", std_index(0)[1], 5)],
+            xch_inputs=[xch_input(0, 1_000)], change_ph=std_index(0)[1],
+            cat_inputs=[good])
+    # Duplicate input coin.
+    with pytest.raises(OfferError, match="duplicate input"):
+        make_offer(cat_inputs=[good, good], **base)
+
+
+def test_cancel_cat_offer_executes():
+    inp = cat_input(0, 1_000, 10)
+    bundle = o.cancel_cat_offer(
+        MASTER, NETWORK, inp, std_index(0)[1],
+        xch_inputs=[xch_input(0, 10_000_000)], fee=1_000_000)
+    spends, sig = o.parse_solutions_bundle(bundle)
+    created = []
+    for spend in spends:
+        created.extend(create_coins(run(spend)))
+    # Full CAT amount back to our CAT outer hash; XCH change minus fee.
+    assert (o.cat_puzzle_hash(LOVE_ASSET, std_index(0)[1]), 1_000) in created
+    assert (std_index(0)[1], 9_000_000) in created
+    assert_bundle_sigs(spends, sig)
