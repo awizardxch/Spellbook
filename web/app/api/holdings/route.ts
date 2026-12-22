@@ -28,6 +28,7 @@ import {
   type AgentAddresses,
   type Session,
 } from "@/lib/auth";
+import { catPuzzleHash, resolveForgeAssets } from "@/lib/forge-assets";
 
 export const dynamic = "force-dynamic";
 
@@ -416,6 +417,94 @@ async function readChiaBatch(
   } catch (e) {
     return batchError(addresses, toError(e));
   }
+}
+
+
+/** CAT balances for Chia mainnet via the Forge asset index: every
+ *  indexed asset's outer puzzle hash per watch address, coin-read in
+ *  relay-sized chunks, coinset fallback when the relay has no peers. */
+async function readChiaCatBalances(
+  cfg: ChainConfig,
+  addresses: string[]
+): Promise<TokenHolding[]> {
+  if (cfg.env !== "mainnet") return [];
+  const inners = addresses
+    .map((a) => chiaAddressToPuzzleHash(a))
+    .filter((p): p is string => p !== null);
+  if (inners.length === 0) return [];
+  const assets = await resolveForgeAssets();
+  const byOuter = new Map<string, (typeof assets)[number]>();
+  for (const asset of assets)
+    for (const inner of inners)
+      byOuter.set(catPuzzleHash(asset.assetId, inner), asset);
+  const outers = Array.from(byOuter.keys());
+  const mojos = new Map<string, number>();
+  const relayUrl =
+    process.env.NEXT_PUBLIC_RELAY_URL ??
+    "https://spellbook-production.up.railway.app";
+  const token = process.env.SPELLBOOK_RELAY_TOKEN;
+  for (let i = 0; i < outers.length; i += 50) {
+    const chunk = outers.slice(i, i + 50);
+    let coins: RelayCoin[] | null = null;
+    if (token) {
+      try {
+        const json = (await fetchJson(`${relayUrl}/v1/coins`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ puzzle_hashes: chunk, network: "mainnet" }),
+        })) as { ok?: unknown; coins?: unknown };
+        if (json.ok === true && Array.isArray(json.coins))
+          coins = json.coins as RelayCoin[];
+      } catch {
+        coins = null;
+      }
+    }
+    if (!coins) {
+      const json = (await fetchJson(
+        "https://api.coinset.org/get_coin_records_by_puzzle_hashes",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            puzzle_hashes: chunk.map((h) => `0x${h}`),
+            include_spent_coins: false,
+          }),
+        }
+      )) as { coin_records?: { coin?: { puzzle_hash?: string; amount?: number } }[] };
+      coins = (json.coin_records ?? []).map((r) => ({
+        puzzle_hash: r.coin?.puzzle_hash?.replace(/^0x/, ""),
+        amount_mojos: r.coin?.amount,
+        spent_height: null,
+      }));
+    }
+    for (const coin of coins) {
+      if (coin.spent_height !== null && coin.spent_height !== undefined)
+        continue;
+      if (typeof coin.puzzle_hash !== "string") continue;
+      if (typeof coin.amount_mojos !== "number") continue;
+      const asset = byOuter.get(coin.puzzle_hash);
+      if (!asset) continue;
+      mojos.set(asset.assetId, (mojos.get(asset.assetId) ?? 0) + coin.amount_mojos);
+    }
+  }
+  const rows: TokenHolding[] = [];
+  for (const asset of assets) {
+    const total = mojos.get(asset.assetId) ?? 0;
+    if (total <= 0) continue;
+    rows.push({
+      contract: asset.assetId,
+      name: asset.symbol,
+      symbol: asset.symbol,
+      decimals: asset.decimals,
+      qty: formatDecimalUnits(String(Math.trunc(total)), asset.decimals),
+      usd: null,
+      chartUrl: null,
+    });
+  }
+  return sortTokens(rows);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1174,7 +1263,7 @@ export async function GET(req: Request): Promise<NextResponse> {
       const total = totalOf(per);
 
       // Fungible tokens: curated ERC-20 lists on EVM, full SPL
-      // discovery on Solana. Chia CATs are not covered yet.
+      // discovery on Solana, Forge-indexed CATs on Chia mainnet.
       let tokens: TokenHolding[] = [];
       try {
         if (cfg.kind === "evm" && cfg.tokens && cfg.tokens.length > 0) {
@@ -1214,6 +1303,8 @@ export async function GET(req: Request): Promise<NextResponse> {
             });
           });
           tokens = sortTokens(rows);
+        } else if (cfg.kind === "chia") {
+          tokens = await readChiaCatBalances(cfg, slice);
         } else if (cfg.kind === "solana") {
           const scan = await readSplTokenBalances(cfg, slice);
           const mints: string[] = [];
