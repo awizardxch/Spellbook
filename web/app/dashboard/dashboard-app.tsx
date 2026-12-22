@@ -821,7 +821,7 @@ export default function DashboardApp({
                               )}
                               {h.tokens.map((t) => (
                                 <tr key={t.contract}>
-                                  <td>
+                                  <td title={t.contract}>
                                     <span className="dash-dot dash-dot-token" />
                                     {t.name}{" "}
                                     <WalletBadge wallet={h.wallet} />
