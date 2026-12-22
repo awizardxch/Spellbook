@@ -19,7 +19,8 @@ import hashlib
 
 from coincurve import PrivateKey
 from Crypto.Hash import keccak
-from py_ecc.bls12_381 import G1, multiply as g1_multiply, curve_order as BLS_R
+
+from spellbook._ecc import G1, multiply as g1_multiply, curve_order as BLS_R
 
 SALT = b"muse-wallet-v1"
 INFO_PREFIX = "muse-wallet/v1/"

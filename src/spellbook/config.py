@@ -182,6 +182,8 @@ def load_config(config_dir: str) -> dict:
     if fot not in ("sage", "relay"):
         raise ValueError("chia.forge_offer_transport must be 'sage' or "
                          "'relay'")
+    if not isinstance(chia_cfg.get("coinset_fallback", False), bool):
+        raise ValueError("chia.coinset_fallback must be true or false")
     responders = chia_cfg.get("forge_responders", {})
     if not isinstance(responders, dict) or not all(
             isinstance(k, str) and isinstance(v, str)

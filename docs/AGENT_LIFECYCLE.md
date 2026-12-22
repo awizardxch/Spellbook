@@ -123,6 +123,20 @@ the agent verifies the release key itself before installing.
 
 ## Upgrade notes
 
+### Next release: relay checks
+
+- **Lookups stay on your Chia relay.** 0.3.4 asked api.coinset.org whenever
+  the relay could not answer, which shows that service which addresses belong
+  together. That is now off. To allow it, set `chia.coinset_fallback` to
+  `true` in `spellbook.json`; it is used only while the relay is down or has
+  no peers. Without it, a relay that is down is an error, as before 0.3.4.
+- **A relay on the wrong network is refused again**, fallback or not.
+- **`forge_status` on the relay transport** calls a swap completed only when
+  the block that spent the offer's coins also created the exact payout. An
+  older payment to the same address no longer counts.
+- **A malformed request can no longer stop the daemon** on Python 3.10 or
+  3.11. It is refused like any other bad request.
+
 ### 0.3.4: security fixes, spending limits, seal code
 
 Fixes from the 2026-12-21 security review. 0.3.3 was tagged but never

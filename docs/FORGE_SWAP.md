@@ -133,7 +133,8 @@ any of them is refused. What the daemon does with it, in order:
    it is the operator's `chia.forge_offer_transport` config (never the
    requester's): `"sage"` (default) has Sage make it through the
    `offer_make` path; `"relay"` has the daemon build and sign it locally
-   via `chia_offer` from coin state read off the Chia relay — no Sage —
+   via `chia_offer` from coin state read off the Chia relay — no Sage
+   (and no other service, unless the operator set `chia.coinset_fallback`) —
    with the expiry as a protocol condition on every maker spend and the
    full offer record stored locally. The relay path builds exactly one
    shape (native XCH offered, one CAT requested) and refuses the rest;
@@ -159,7 +160,8 @@ any of them is refused. What the daemon does with it, in order:
    cancel reads `cancelled`). For a relay-transport offer the same proof
    comes from the relay: every maker coin spent on chain AND coins at the
    CAT payout puzzle hash (the CAT outer puzzle over the approved receive
-   inner hash) totalling at least the sized ask; maker coins spent without
+   inner hash) of exactly the sized ask, created in the block that spent
+   the maker coins; maker coins spent without
    that payout read `spent_unproven` and the offer stays open. The router's
    pool check (`pool_tips_spent`, R8) is reported beside it as information
    only: spent pool coins alone could be another trader's swap, and on the
