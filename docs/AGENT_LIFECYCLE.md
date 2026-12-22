@@ -123,6 +123,20 @@ the agent verifies the release key itself before installing.
 
 ## Upgrade notes
 
+### Next release: seal code, backup commands refuse the agent
+
+- **Sealing needs the SEAL CODE.** It is printed with the paper backup.
+  Backups made before this have none: the human runs `sudo spellbook
+  export` again to see it and writes it on the same paper. Existing seals
+  still unlock as before.
+- **`export --reveal-key` and `backup-confirm` refuse the agent's login**
+  unless `--agent-has-root` is given.
+- **As root, the sealed file is not written to a directory the agent
+  controls.** See "Where to keep it" in [SEALED_SEED.md](SEALED_SEED.md).
+
+After upgrading, the human removes the agent's general `sudo`
+([AGENT_ONBOARDING.md §6](AGENT_ONBOARDING.md), "Take root away").
+
 ### 0.3.3: release acceptance hardened, seed custody, Forge swaps
 
 Three changes since 0.3.2 (security review 2026-10-15, rounds 1–3, and

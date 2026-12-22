@@ -776,10 +776,32 @@ def pending_message(prefix: str) -> str:
         "recovery words (review S-16), so fund-moving routes are refused; "
         "read-only routes still work. The HUMAN runs, at their own terminal: "
         f"`sudo spellbook export --prefix {prefix}` (shows the words, asks "
-        "3 back). If they can only reach you: `sudo spellbook export --prefix "
-        f"{prefix} --reveal-key <their page's public key>`, they decrypt it on "
-        "their page, write the words down, and give you the confirmation code "
-        f"inside it for `sudo spellbook backup-confirm --prefix {prefix}`.")
+        "3 back). If they can only reach you, see the reveal-key route in "
+        "docs/AGENT_ONBOARDING.md, section 6.")
+
+
+# ---------------------------------------------------------------- seal code
+
+def seal_code(seed: bytes) -> str:
+    """The code a seal envelope must carry: SEAL-XXXX-XXXX-XXXX-XXXX.
+
+    Anyone can encrypt to the ceremony PUBLIC key, so an envelope alone
+    does not prove the human made it: the agent relaying it could swap in
+    one holding its own password. This code is derived from the live seed
+    and shown only with the paper backup, so only its holder can name it.
+    It opens nothing, and stays the same after a restore."""
+    n = int.from_bytes(hmac.new(seed, b"spellbook-seal-code/v1",
+                                hashlib.sha256).digest(), "big")
+    out = ""
+    for _ in range(16):
+        n, i = divmod(n, len(_CODE_ALPHABET))
+        out += _CODE_ALPHABET[i]
+    return "SEAL-" + "-".join(out[i:i + 4] for i in range(0, 16, 4))
+
+
+def seal_code_ok(code, seed: bytes) -> bool:
+    return isinstance(code, str) and hmac.compare_digest(
+        _norm_code(code).encode(), _norm_code(seal_code(seed)).encode())
 
 
 # ---------------------------------------------------------------- one-time code

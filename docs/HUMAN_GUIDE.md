@@ -27,6 +27,11 @@ Two things, both delivered to you at install, out-of-band:
   relays without ever seeing the words. Write both down on paper,
   offline, two copies in two places. SET 1 imports into stock wallets (Sage,
   MetaMask); SET 2 recovers through the Spellbook daemon only.
+- **The SEAL CODE**, printed under the words. Write it on the same paper.
+  Only the seal page asks for it; never give it to your agent.
+- **Root on the machine.** An agent with `sudo` can read your words. Run
+  the backup commands yourself, and remove the agent's `sudo` after the
+  install ([how](AGENT_ONBOARDING.md)).
 - **The seal password** (you choose it; see [SEALED_SEED.md](SEALED_SEED.md)).
   It locks a copy of the seed that survives your agent's VM being wiped.
   After a wipe, your agent sends you a one-time link, and you enter the

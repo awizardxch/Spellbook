@@ -32,6 +32,7 @@
 
   function clearFields() {
     $("pw1").value = ""; $("pw2").value = ""; $("pwU").value = "";
+    $("sealCode").value = "";
     $("pw1").type = $("pw2").type = "password";
     $("togglePw").textContent = "Show";
   }
@@ -45,12 +46,19 @@
       err.textContent = "Compare the key fingerprint first (step 1), or tick the box if you have none.";
       return;
     }
-    var pw;
+    var pw, code = null;
     if (op === "seal") {
       pw = $("pw1").value;
       if (pw !== $("pw2").value) { err.textContent = "The two passwords do not match."; return; }
       var problem = SB.passwordProblem(pw);
       if (problem) { err.textContent = "Password refused: " + problem + "."; return; }
+      if (!$("noCode").checked) {
+        code = SB.normSealCode($("sealCode").value);
+        if (!code) {
+          err.textContent = "Enter the SEAL CODE from your paper backup. It starts with SEAL- and has 16 more characters.";
+          return;
+        }
+      }
     } else {
       pw = $("pwU").value;
       if (!pw) { err.textContent = "Enter your seal password."; return; }
@@ -58,8 +66,9 @@
     var btn = $("encBtn");
     btn.disabled = true;
     try {
-      var env = await SB.sealEnvelope(op, { password: pw }, key.der);
-      pw = null;
+      var env = await SB.sealEnvelope(op,
+        code ? { password: pw, code: code } : { password: pw }, key.der);
+      pw = code = null;
       clearFields();
       $("envOut").textContent = env;
       SB.show($("outStep"), true);

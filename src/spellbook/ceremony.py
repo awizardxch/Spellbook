@@ -30,7 +30,11 @@ Envelope (what seal.html / restore.html print):
   AAD = canonical JSON of {alg, kfp, kind, v} (sorted keys, no spaces), so
   a seal envelope cannot be replayed as an unlock, nor opened by a key
   with another fingerprint.
-  Plaintext JSON: {"password": ...} for seal/unlock;
+  Plaintext JSON: {"password": ..., "code": ...} for seal, where code is
+  the SEAL- code from the paper backup (custody.seal_code): the public key
+  is public, so without it anyone, the relaying agent included, could make
+  a seal envelope. {"password": ...} for unlock, which the password itself
+  proves;
   {"set1_standard": words, "set2_daemon": words} for restore (SET 1 is the
   standard BIP-39 recovery, SET 2 the daemon's KDF seed: the paper labels).
 
@@ -341,6 +345,12 @@ def refuse_agent_uid(config_dir: str | None = None) -> None:
     try:
         with open(os.path.join(d, "spellbook.json")) as f:
             uids = json.load(f).get("allowed_request_uids") or []
+    except PermissionError:
+        # The daemon user can always read its own config, so this is not it.
+        raise CeremonyError(
+            f"refusing: this OS user cannot read {d}, so it is not the daemon "
+            "user. Envelopes are opened by the daemon user (sudo -u spellbook "
+            "...) or root, never by the agent")
     except (OSError, ValueError):
         return
     if os.getuid() in uids:
@@ -348,6 +358,26 @@ def refuse_agent_uid(config_dir: str | None = None) -> None:
             "refusing: this OS user holds the agent's request token. Envelopes "
             "are opened by the daemon user (sudo -u spellbook ...) or root, "
             "never by the agent")
+
+
+def _check_seal_code(code, config_dir: str | None) -> None:
+    """Refuse a seal envelope the paper backup's holder did not make."""
+    from spellbook import custody, sealed
+    d = sealed.locate(config_dir)["config_dir"]
+    try:
+        live, _ = custody.live_seed(d)
+    except (OSError, ValueError, custody.CustodyError):
+        live = None
+    if live is None:
+        raise CeremonyError("no readable seed on this install, nothing to seal")
+    if not custody.seal_code_ok(code, live):
+        raise CeremonyError(
+            ("this seal envelope carries the wrong SEAL- code" if code else
+             "this seal envelope carries no SEAL- code")
+            + ", so nothing shows your human made it; nothing was sealed. The "
+            "code is in the paper backup: the human runs `sudo spellbook "
+            "export` in their own terminal, or opens the hosted backup page, "
+            "and types it on the seal page. It is never typed into chat")
 
 
 def apply_password(envelope: str, key_path: str, *, config_dir=None,
@@ -365,6 +395,7 @@ def apply_password(envelope: str, key_path: str, *, config_dir=None,
             problem = password_problem(pw)
             if problem:
                 raise CeremonyError("seal password refused: " + problem)
+            _check_seal_code(payload.get("code"), config_dir)
             kw = {"n": n} if n else {}
             r = sealed.seal(pw, config_dir=config_dir, path=sealed_path,
                             replace=replace, **kw)

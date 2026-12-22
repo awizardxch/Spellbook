@@ -98,7 +98,9 @@ AGENT_HINT.update({
               "password in chat.",
     "unsealed": "seed present but NOT sealed: a VM wipe now needs the paper "
                 "backup. Call spellbook_seed_viewer and give your human the "
-                "hosted seal link; relay the envelope they return.",
+                "hosted seal link; relay the envelope they return. The page "
+                "asks them for the SEAL CODE on their paper backup: never "
+                "ask for it in chat.",
 })
 
 
@@ -129,11 +131,15 @@ def _seed_viewer(args):
                 "the words are on paper, send me the BACKUP CONFIRMATION "
                 "CODE the page shows: until then the wallet cannot move "
                 "funds."),
-            "then": ("run `sudo spellbook export --reveal-key <their public "
-                     "key>` and paste them the envelope it prints. It is "
-                     "ciphertext to you. When they send the confirmation "
-                     "code, pipe it on stdin (never argv) to `sudo spellbook "
-                     "backup-confirm`."),
+            "then": ("whoever has root on this machine, other than you, runs "
+                     "`sudo spellbook export --reveal-key <their public "
+                     "key>` and sends them the envelope it prints, then "
+                     "pipes the confirmation code on stdin (never argv) to "
+                     "`sudo spellbook backup-confirm`. Both refuse your own "
+                     "login: with root you could read the words yourself. If "
+                     "you are the only one with access, ask your human "
+                     "whether they accept that before adding "
+                     "--agent-has-root (docs/AGENT_ONBOARDING.md, section 6)."),
         })
         return out
     if page == "seal" and st["state"] not in ("locked", "unsealed"):

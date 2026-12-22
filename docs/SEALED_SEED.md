@@ -51,11 +51,20 @@ human's browser (no network, pinned by `ceremony/asset-index.json`):
 2. The human compares the **Spellbook daemon key fingerprint** the page
    shows with the one the daemon printed for them (installer log, their
    own terminal `spellbook export` screen, `sudo spellbook ceremony-key`),
-   types the password, and pastes the agent an encrypted envelope.
+   types the password, and pastes the agent an encrypted envelope. To
+   seal, they also type the **SEAL CODE** printed with their paper backup.
 3. The agent saves the envelope to a file; the daemon user opens it:
-   `sudo -u spellbook spellbook-ceremony apply FILE`. It refuses the
-   agent's OS user, enforces the password strength rule the page shows,
-   and seals or unlocks. The agent cannot open the envelope.
+   `sudo -u spellbook /opt/spellbook/venv/bin/spellbook-ceremony apply - < FILE`.
+   It refuses the agent's OS user, enforces the password strength rule the
+   page shows, and seals or unlocks. The agent cannot open the envelope.
+
+**Why the SEAL CODE.** Anyone can encrypt to a public key, so the agent
+could replace the human's envelope with one holding its own password. The
+code is derived from the seed, shown only with the paper backup, and
+travels inside the envelope; `apply` refuses to seal without it. It opens
+nothing and stays the same after a restore. A backup made before this
+version has no code: run `sudo spellbook export` once more to see it.
+Unlocking needs no code, because only the right password opens the seal.
 
 The relay step needs the daemon user or root. There is deliberately no
 daemon route for it: a request-token route that installs an envelope
@@ -98,7 +107,21 @@ no scripts. The server logs neither the token nor the password.
   password, and reveals nothing usable about a 256-bit seed.
 - The file is written 0600 through a temp file and an atomic rename. The
   seed files are written 0600 with `O_EXCL`. When run as root (system
-  install), each file is chowned to the owner of its directory.
+  install), each file goes to the daemon user, and a directory that anyone
+  but root and the daemon user can change is refused.
+
+**Where to keep it on a system install.** The directory must survive a wipe
+and belong to the daemon user, even inside the agent's workspace. Never
+hand the file to the agent: with a password it chose or guessed, the file
+is the wallet. Pass the path with `--sealed`:
+
+```bash
+sudo install -d -o spellbook -g spellbook -m 700 <persistent dir>
+```
+
+The agent can still delete or swap a directory that sits inside its own
+workspace, so keep the paper backup, and after an unlock check that the
+addresses are the ones on it.
 
 ## Safety rules the code enforces
 

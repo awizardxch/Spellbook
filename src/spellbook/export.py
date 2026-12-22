@@ -129,6 +129,7 @@ def paper_backup_text(kdf_seed: bytes | None, std_entropy: bytes | None,
                       terminal: bool = True,
                       live_std_seed: bytes | None = None,
                       confirm_code: str | None = None,
+                      seal_code: str | None = None,
                       ceremony_fingerprint: str | None = None) -> str:
     """The paper backup: words and addresses, never raw keys."""
     if kdf_seed is None and std_entropy is None and live_std_seed is None:
@@ -205,12 +206,20 @@ def paper_backup_text(kdf_seed: bytes | None, std_entropy: bytes | None,
             "A sealing page must show this same fingerprint before you seal",
             "or restore anything to it. Note at least the first 16 digits.",
         ]
+    if seal_code is not None:
+        lines += [
+            "",
+            "SEAL CODE:  " + seal_code,
+            "Write it down with the words. The seal page asks for it: it",
+            "proves that you, not your agent, chose the seal password. Type",
+            "it ONLY on that page. Never give it to your agent.",
+        ]
     if confirm_code is not None:
         lines += [
             "",
             "BACKUP CONFIRMATION CODE:  " + confirm_code,
-            "When everything above is on paper, two copies, give this code",
-            "to your agent (or run `sudo spellbook backup-confirm`). Until",
+            "When everything above is on paper, two copies, enter this code",
+            "with `sudo spellbook backup-confirm` from your own login. Until",
             "then the wallet refuses to move funds. The code only confirms",
             "your backup; it cannot open the wallet. One use, 7 days.",
         ]
@@ -319,10 +328,33 @@ def _ceremony_fp(prefix: str) -> str | None:
     return custody.grouped(info["fingerprint"]) if info else None
 
 
+def agent_root_guard(what: str, prefix: str, agent_has_root: bool) -> str | None:
+    """Why the agent's login may not run `what`, or None when it may.
+
+    Reading the backup needs root, and an agent with that can encrypt both
+    word sets to a key of its own and confirm the backup itself. So it is
+    refused from the agent's login unless the caller states that this
+    install has no separation. A guard against setting that up unknowingly,
+    not a boundary: root can always get around it."""
+    if agent_has_root or login_uid() not in _agent_uids(prefix):
+        return None
+    return (f"{what} was run from the agent's login. An agent that can run "
+            "this as root can read the recovery words, so nothing separates "
+            "it from the wallet. The human runs it from their own login. If "
+            "they have no other access and accept that, add "
+            "--agent-has-root, and remove the agent's sudo afterwards")
+
+
 def run_export(prefix: str, *, reveal_key: str | None = None,
-               tty_path: str = "/dev/tty", verify: bool = True) -> int:
+               tty_path: str = "/dev/tty", verify: bool = True,
+               agent_has_root: bool = False) -> int:
     """The CLI body. Returns the exit status; reasons go to stderr."""
     from spellbook import custody
+    if reveal_key is not None:
+        reason = agent_root_guard("export --reveal-key", prefix, agent_has_root)
+        if reason:
+            print(f"spellbook export: refused — {reason}", file=sys.stderr)
+            return EXIT_REFUSED
     if reveal_key is None:
         reason = export_guard(sys.stdin.isatty(), sys.stdout.isatty(),
                               login_uid(), _agent_uids(prefix))
@@ -346,6 +378,8 @@ def run_export(prefix: str, *, reveal_key: str | None = None,
                                  terminal=reveal_key is None,
                                  live_std_seed=live_std,
                                  confirm_code=code,
+                                 seal_code=(custody.seal_code(live)
+                                            if live is not None else None),
                                  ceremony_fingerprint=_ceremony_fp(prefix))
     except PermissionError:
         print("spellbook export: cannot read the seed files — run it as root "
@@ -436,9 +470,14 @@ def _record_confirmation(prefix: str, live: bytes | None,
     return " Backup confirmed: fund-moving routes are open."
 
 
-def run_backup_confirm(prefix: str, code: str) -> int:
+def run_backup_confirm(prefix: str, code: str, *,
+                       agent_has_root: bool = False) -> int:
     """`spellbook backup-confirm`: the reveal-key path's one-time code."""
     from spellbook import custody
+    reason = agent_root_guard("backup-confirm", prefix, agent_has_root)
+    if reason:
+        print(f"spellbook backup-confirm: refused — {reason}", file=sys.stderr)
+        return EXIT_REFUSED
     live, _ = _live(prefix)
     if live is None:
         print("spellbook backup-confirm: cannot read the live seed — run it "

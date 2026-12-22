@@ -43,7 +43,7 @@ sudo -u spellbook spellbook-ceremony apply envelope.txt  # daemon user: opens wh
 The link opens `https://spellbook.awizard.dev/ceremony/seal.html` with the
 daemon's ceremony PUBLIC key in the fragment. The human checks the
 Spellbook daemon key fingerprint against the one the daemon printed for
-them, picks a password (the page and `apply` share a strength rule), and
+them, enters the SEAL CODE from the paper backup, picks a password (the page and `apply` share a strength rule), and
 returns an encrypted envelope. The daemon user opens it and the seed files
 are encrypted into `~/workspace/.spellbook/seed.sealed` (scrypt +
 AES-256-GCM). A human at the VM's terminal can instead run `spellbook-seed

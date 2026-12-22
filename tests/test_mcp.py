@@ -224,7 +224,9 @@ def test_seed_tools_hand_out_the_hosted_page_only(live, monkeypatch, tmp_path):
 
     # The human's browser seals the password to the key in the fragment.
     pw = "an mcp test seal password 9!"
-    env_seal = ceremony.seal_envelope("seal", {"password": pw}, der)
+    from spellbook import custody
+    code = custody.seal_code(custody.live_seed(str(tmp))[0])
+    env_seal = ceremony.seal_envelope("seal", {"password": pw, "code": code}, der)
     ok, text = agent_tools.call_tool("spellbook_ceremony_inspect",
                                      {"envelope": env_seal})
     assert ok and json.loads(text)["kind"] == "seal" and pw not in text
