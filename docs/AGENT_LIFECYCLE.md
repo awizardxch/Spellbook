@@ -123,6 +123,31 @@ the agent verifies the release key itself before installing.
 
 ## Upgrade notes
 
+### 0.3.6: new installs finish, and the agent can run `spellbook`
+
+- **From 0.3.4 or 0.3.5:** `spellbook upgrade 0.3.6`, once the release is 24 h
+  old. If the agent gets `Permission denied` or has no `spellbook` command,
+  use `sudo -n /usr/local/bin/spellbook-upgrade 0.3.6` instead.
+- **From 0.3.2:** go straight to 0.3.6. The human runs, once, as root,
+  `bash install.sh --upgrade 0.3.6` from the verified release.
+- Then do the steps below for each version you skipped.
+
+**What changes**
+
+- **A new install shows the paper backup steps again.** Earlier releases
+  printed `INSTALL COMPLETE`, then stopped with `Permission denied` before
+  them. If yours did, the wallet is installed but refuses to move funds until
+  the human runs, in their own terminal,
+  `sudo /opt/spellbook/venv/bin/spellbook export --prefix /opt/spellbook`.
+- **The agent has its own `spellbook`, `spellbook-ceremony` and
+  `spellbook-mcp`** in `/usr/local/bin`. The wallet's folder stays closed to
+  it. A command of the same name that is already there is left alone, and the
+  installer says where the new one is.
+- **New install, exit status 4:** everything is installed, but the agent could
+  not reach the wallet. The reason is printed above the backup steps.
+
+After the upgrade, run `spellbook doctor` as the agent.
+
 ### 0.3.5: relay checks, malformed requests
 
 Fixes for problems found in 0.3.4. Upgrade if you run it.

@@ -6,7 +6,7 @@ two ordinary users (one plays the agent). Use testnet only.
 
 `OLD` is a checkout of an earlier release. `NEW` is a checkout of the commit
 you intend to tag. Run the whole test once for each release still in use:
-0.3.2 and 0.3.4 today. The commands below show 0.3.2.
+0.3.2, 0.3.4 and 0.3.5 today. The commands below show 0.3.2.
 
 ## 1. Install the old release
 
