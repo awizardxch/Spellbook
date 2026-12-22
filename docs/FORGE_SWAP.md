@@ -15,7 +15,8 @@ against. Every rule here was exercised against the hosted responder on
   `network` it serves.
 - **Network:** mainnet (live since 2026-10-09) and testnet11.
 - **Spellbook agents:** use the `forge_swap` intent (below). It takes the
-  wallet-built path: Sage makes the offer, so the daemon never signs a spend
+  wallet-built path: the wallet makes the offer (Sage, or the daemon
+  locally on the relay transport), so the daemon never signs a spend
   the router built, and none of the decoding in "Binding the spends to the
   intent" is needed. That section stays for programs that hold a bare key
   and use `build` / `finalize`.
@@ -125,10 +126,18 @@ any of them is refused. What the daemon does with it, in order:
 3. **On approval, quote and size again** from the router now configured. It
    must be the router the human approved, and the sized ask must still be at
    least the minimum; otherwise nothing is signed.
-4. **Sage makes the offer** through the `offer_make` path: give exactly
-   `amount_in`, ask for the fresh sized amount (at least the minimum),
-   paid to the approved receive address, balance-checked, expiring after
-   `chia.forge_offer_ttl_seconds` (default 600). **From this point the
+4. **The wallet makes the offer**: give exactly `amount_in`, ask for the
+   fresh sized amount (at least the minimum), paid to the approved receive
+   address, balance-checked, expiring after
+   `chia.forge_offer_ttl_seconds` (default 600). Which custody path builds
+   it is the operator's `chia.forge_offer_transport` config (never the
+   requester's): `"sage"` (default) has Sage make it through the
+   `offer_make` path; `"relay"` has the daemon build and sign it locally
+   via `chia_offer` from coin state read off the Chia relay — no Sage —
+   with the expiry as a protocol condition on every maker spend and the
+   full offer record stored locally. The relay path builds exactly one
+   shape (native XCH offered, one CAT requested) and refuses the rest;
+   CAT-offered and CAT → XCH swaps stay on Sage. **From this point the
    signed offer can be filled by whoever holds it until it expires**: the
    rehearsal hands it to the router. So the offer is recorded open
    (`forge_open.json`), and a second swap of the same pair is refused until
@@ -147,11 +156,15 @@ any of them is refused. What the daemon does with it, in order:
 7. **Watch** with `forge_status {chain, offer_id, watch?}`. `confirmed` is
    the wallet's own proof: Sage shows the swap's offer `completed`, i.e. its
    reserved coins were spent by a bundle that paid what the offer asks (a
-   cancel reads `cancelled`). The router's pool check (`pool_tips_spent`,
-   R8) is reported beside it as information only: spent pool coins alone
-   could be another trader's swap, and on the live run below the trade
-   landed and paid exactly while the router's watch still named an unspent
-   coin.
+   cancel reads `cancelled`). For a relay-transport offer the same proof
+   comes from the relay: every maker coin spent on chain AND coins at the
+   CAT payout puzzle hash (the CAT outer puzzle over the approved receive
+   inner hash) totalling at least the sized ask; maker coins spent without
+   that payout read `spent_unproven` and the offer stays open. The router's
+   pool check (`pool_tips_spent`, R8) is reported beside it as information
+   only: spent pool coins alone could be another trader's swap, and on the
+   live run below the trade landed and paid exactly while the router's
+   watch still named an unspent coin.
 
 The Forge charges its router fee off the pool's payout, so the offer
 receives exactly what it asks for; anything above that and the rate's fee
@@ -163,7 +176,9 @@ at most the public rate it was quoted at.
 
 Tests: `tests/test_forge_swap.py` (bounds-only schema, config-pinned
 router, network check, always-queue, sizing, the wallet's rate, the
-execution order, ambiguous vs definite outcomes, the fee caps).
+execution order, ambiguous vs definite outcomes, the fee caps) and
+`tests/test_forge_relay.py` (the relay transport: local offer build and
+signing, encumbrance, relay status proof, native-route cancellation).
 
 ### Live run through `forge_swap` (2026-10-17/18, testnet11)
 

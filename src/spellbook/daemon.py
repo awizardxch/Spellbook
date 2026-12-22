@@ -2491,6 +2491,23 @@ class Daemon:
                                   token_provider=token_provider)
         return rpc
 
+    def _read_coins(self, chain: str, puzzle_hashes: list) -> list:
+        """Coin reads: relay first, coinset fallback when it has no peers."""
+        from spellbook import chia_relay
+        network = chia.NETWORKS[chain]
+        try:
+            return self._chia_relay_rpc(network).coins(puzzle_hashes, network)
+        except chia_relay.RelayError:
+            return chia_relay.CoinsetReads(network).coins(puzzle_hashes)
+
+    def _read_coin_ids(self, chain: str, coin_ids: list) -> dict:
+        from spellbook import chia_relay
+        network = chia.NETWORKS[chain]
+        try:
+            return self._chia_relay_rpc(network).coin_ids(coin_ids, network)
+        except chia_relay.RelayError:
+            return chia_relay.CoinsetReads(network).coin_ids(coin_ids)
+
     def _execute_chia_spend_via_relay(self, params: dict) -> dict:
         """Build, sign (locally), and broadcast an approved XCH transfer
         via the spellbook-chia-relay.
@@ -3013,14 +3030,17 @@ class Daemon:
         from spellbook import chia_relay, chia_sign
         network = chia.NETWORKS[chain]
         rpc = self._chia_relay_rpc(network)
-        st = rpc.status(network)
-        if st.get("network") != network:
-            raise chia_relay.RelayError(
-                f"relay network {st.get('network')!r} != expected "
-                f"{network!r} — refusing")
+        try:
+            st = rpc.status(network)
+            if st.get("network") != network:
+                raise chia_relay.RelayError(
+                    f"relay network {st.get('network')!r} != expected "
+                    f"{network!r} — refusing")
+        except chia_relay.RelayError:
+            pass  # coin reads fall back to coinset; broadcast still relay
         master_sk = self._chia_master_sk(chain)
         puzzle_hashes, index_for_ph = self._own_puzzle_hashes(chain)
-        coins = rpc.coins(puzzle_hashes, network)
+        coins = self._read_coins(chain, puzzle_hashes)
         unspent = [c for c in coins if c.get("spent_height") is None]
         return rpc, network, master_sk, unspent, index_for_ph, puzzle_hashes
 
@@ -3277,6 +3297,9 @@ class Daemon:
                 f"offer failed native parse: {e}") from e
         give = legs["requested"]  # what we must pay (maker's requested)
         get = legs["offered"]     # what we receive (maker's offered)
+        if any(a != "native" for a, _ in give + get):
+            raise chia_relay.RelayError(
+                "native take path is XCH-only — non-native legs go through Sage")
         want_give = [(it["asset"], it["amount_mojos"])
                      for it in params["_give"]]
         want_get = [(it["asset"], it["amount_mojos"])
@@ -3445,6 +3468,11 @@ class Daemon:
             return {"ok": False, "error": f"offer failed native parse: {e}"}
         give = legs["requested"]
         get = legs["offered"]
+        if any(a != "native" for a, _ in give + get):
+            # Parseable but not native-takeable (e.g. an XCH -> CAT
+            # offer): completing a CAT settlement is not implemented on
+            # the native path, so this is Sage's, never queued as native.
+            return None
         if not self._offer_native_route(chain):
             return {"ok": False,
                     "error": "native XCH offers need a configured Chia relay "
@@ -3480,7 +3508,7 @@ class Daemon:
         offered_all = []
         for oid in ids:
             rec = self._offer_load(oid)
-            if rec is None or rec.get("transport") != "native":
+            if rec is None or rec.get("transport") not in ("native", "forge-relay"):
                 return None  # not ours: caller tries Sage
             if rec.get("status") != "open":
                 return {"ok": False,
@@ -5503,11 +5531,13 @@ class Daemon:
     #
     # docs/FORGE_SWAP.md. The requester sends bounds; the daemon quotes from
     # the router in ITS config, shows the human the route it found, and on
-    # approval has Sage make the offer (the offer_make path: own payee, own
-    # coins, balance-checked), rehearses it, settles it once, and hands back
-    # what to watch. The daemon never signs a spend the router built.
+    # approval has the offer made — by Sage (the offer_make path: own payee,
+    # own coins, balance-checked) or, when chia.forge_offer_transport is
+    # "relay", built and signed locally from relay coin state (XCH -> CAT
+    # only) — then rehearses it, settles it once, and hands back what to
+    # watch. The daemon never signs a spend the router built.
     #
-    # Once Sage has made the offer, the signed offer is in the router's hands
+    # Once the offer has been made, the signed offer is in the router's hands
     # (the rehearsal carries it) and anyone holding it can fill it until it
     # expires, whatever the router answered. So every outcome short of a
     # proven settle leaves the offer OPEN on record: a second swap of the same
@@ -5534,6 +5564,19 @@ class Daemon:
             ttl = 600
         return max(120, min(ttl, 3600))
 
+    def _forge_offer_transport(self) -> str:
+        """Which custody path builds a Forge swap's offer: ``"sage"``
+        (default; Sage makes the offer) or ``"relay"`` (the daemon
+        builds and signs it locally via chia_offer, reading coins from
+        the Chia relay — no Sage).  Operator config only
+        (``chia.forge_offer_transport``), never requester input; an
+        unknown value fails closed."""
+        transport = self.chia_cfg.get("forge_offer_transport", "sage")
+        if transport not in ("sage", "relay"):
+            raise chia.SageError(
+                f"chia.forge_offer_transport {transport!r} is not 'sage' "
+                "or 'relay' — refusing")
+        return transport
     def _forge_floor(self, expected_out) -> int:
         """The least a swap may ask for, given the quote the human was shown.
         The requester's own minimum can only be stricter: it comes from the
@@ -5586,6 +5629,90 @@ class Daemon:
                     f"an earlier Forge offer for this pair ({offer_id}) may still "
                     f"fill until {o['expires']} (unix); wait for it to expire, "
                     "confirm it with forge_status, or cancel it with offer_cancel")
+
+    def _make_forge_offer_relay(self, chain: str, give: str, take: str,
+                                amount_in: int, amount_out: int, fee: int,
+                                expires: int, params: dict) -> tuple:
+        """Build a Forge swap's offer locally (relay transport).
+
+        The Sage-free twin of the ``offer_make`` step in
+        :meth:`_execute_forge_swap`: coins are read fresh from the Chia
+        relay, the XCH → CAT offer is built and signed locally via
+        :mod:`spellbook.chia_offer` with a protocol-level expiry, and
+        the full offer record is stored locally (status ``open``) so
+        its maker coins are encumbered for every other selection and
+        :meth:`rt_forge_status` / offer cancellation can work from the
+        relay alone.  Scope is exactly one shape — native XCH offered,
+        one CAT requested, paid to the approved own receive puzzle
+        hash; anything else fails closed (CAT offered, CAT → XCH and
+        multi-leg shapes stay on Sage).  Returns (offer_id, offer).
+        Raises RelayError on any refusal before the offer exists —
+        nothing has left the machine at that point.
+        """
+        from spellbook import chia_offer, chia_relay
+        if give != "native" or not chia_offer.is_cat_asset(take):
+            raise chia_relay.RelayError(
+                "the relay Forge path builds XCH -> CAT offers only "
+                f"(got {give!r} -> {take!r}); other shapes need the Sage "
+                "transport (chia.forge_offer_transport) — refusing")
+        if not self._offer_native_route(chain):
+            raise chia_relay.RelayError(
+                "relay Forge offers need a configured Chia relay "
+                f"(chia.relay_urls[{chia.NETWORKS[chain]}]) — refusing")
+        # An open Forge offer with no local relay record (a Sage-made
+        # one) has maker coins this path cannot see; selecting around
+        # it could double-commit a coin.  Same-pair opens already
+        # refused in _execute_forge_swap, so any such record here is
+        # another pair's.
+        for oid in self._forge_open_offers():
+            rec = self._offer_load(oid)
+            if rec is None or rec.get("transport") != "forge-relay":
+                raise chia_relay.RelayError(
+                    f"Forge offer {oid} is still open and its coins are "
+                    "not visible to the relay path — wait for it to "
+                    "expire, confirm it with forge_status, or cancel it "
+                    "before a relay Forge swap")
+        receive_ph_hex = params.get("_receive_ph")
+        if not receive_ph_hex:
+            raise chia_relay.RelayError(
+                "approved forge_swap carries no receive puzzle hash — refusing")
+        receive_ph = bytes.fromhex(receive_ph_hex)
+        (rpc, network, master_sk, unspent, index_for_ph,
+         puzzle_hashes) = self._native_relay_coins(chain)
+        if receive_ph.hex() not in index_for_ph:
+            raise chia_relay.RelayError(
+                "approved receive puzzle hash is not ours — refusing")
+        inputs, _total = self._native_select(
+            unspent, index_for_ph, amount_in + fee,
+            exclude=self._open_offer_coin_ids())
+        built = chia_offer.make_offer(
+            master_sk, network,
+            offered=[("native", amount_in)],
+            requested=[chia_offer.RequestedPayment(
+                take, receive_ph, amount_out, memos=[receive_ph])],
+            xch_inputs=inputs,
+            change_ph=bytes.fromhex(puzzle_hashes[0]),
+            fee=fee,
+            expires_at_second=expires,
+        )
+        self._offer_store({
+            "offer_id": built.offer_id,
+            "offer": built.offer_str,
+            "bundle_hex": built.bundle_bytes.hex(),
+            "maker_coins": built.maker_coins,
+            "offered": [[a, m] for a, m in built.offered],
+            "requested": [[a, m] for a, m in built.requested],
+            "nonce": built.nonce.hex(),
+            "status": "open",
+            "chain": chain,
+            "network": network,
+            "transport": "forge-relay",
+            "created_at": time.time(),
+            "expires_at_second": expires,
+            "receive_ph": receive_ph.hex(),
+            "cat_payout_ph": chia_offer.cat_puzzle_hash(take, receive_ph).hex(),
+        })
+        return built.offer_id, built.offer_str
 
     @staticmethod
     def _forge_display(intent, pick_out: int) -> dict:
@@ -5723,10 +5850,13 @@ class Daemon:
         """Read-only: has an approved Forge swap landed? `confirmed` is the
         wallet's own proof: Sage shows the swap's offer `completed`, i.e. its
         reserved coins were spent by a bundle that paid what the offer asks (a
-        cancel reads `cancelled`). Spent pool coins alone could be another
-        trader's swap, so the router's pool check is reported beside it, as
-        information only: on a live testnet11 split (2026-10-17) the trade
-        landed, paid exactly, and the router's watch still named an unspent coin."""
+        cancel reads `cancelled`). For a relay-transport offer the same proof
+        comes from the relay (see _forge_status_relay): maker coins spent AND
+        the CAT payout present at the offer's payout puzzle hash. Spent pool
+        coins alone could be another trader's swap, so the router's pool
+        check is reported beside it, as information only: on a live testnet11
+        split (2026-10-17) the trade landed, paid exactly, and the router's
+        watch still named an unspent coin."""
         if not set(p).issubset(FORGE_STATUS_FIELDS) or not {"chain", "offer_id"} <= set(p):
             return {"ok": False,
                     "error": "schema violation: forge_status needs chain, "
@@ -5735,12 +5865,6 @@ class Daemon:
         if chain not in chia.NETWORKS or not isinstance(offer_id, str):
             return {"ok": False, "error": "forge_status needs a Chia chain and "
                                           "the offer_id the swap returned"}
-        try:
-            rpc, _, _ = self._chia_sage_rpc(chain)
-            record = rpc.get_offer(offer_id)
-        except chia.SageError as e:
-            return {"ok": False, "error": f"offer {offer_id}: {e}"}
-        offer_status = record.get("status") if isinstance(record, dict) else None
         tips = {"tips_spent": False, "proof": None, "detail": None}
         if isinstance(watch, dict):
             try:
@@ -5748,6 +5872,17 @@ class Daemon:
                 tips = forge_mod.status(base, watch)
             except forge_mod.ForgeError as e:
                 tips = {"tips_spent": False, "proof": None, "detail": str(e)}
+        # A locally stored relay-transport offer proves itself from the
+        # relay; Sage is never consulted for it.
+        rec = self._offer_load(offer_id)
+        if rec is not None and rec.get("transport") == "forge-relay":
+            return self._forge_status_relay(rec, chain, offer_id, tips)
+        try:
+            rpc, _, _ = self._chia_sage_rpc(chain)
+            record = rpc.get_offer(offer_id)
+        except chia.SageError as e:
+            return {"ok": False, "error": f"offer {offer_id}: {e}"}
+        offer_status = record.get("status") if isinstance(record, dict) else None
         confirmed = offer_status == "completed"
         if offer_status in ("completed", "cancelled", "expired"):
             self._forge_mark_settled(offer_id)
@@ -5755,15 +5890,93 @@ class Daemon:
                 "pool_tips_spent": tips["tips_spent"], "proof": tips["proof"],
                 "detail": tips["detail"]}
 
+    def _forge_status_relay(self, rec: dict, chain: str, offer_id: str,
+                            tips: dict) -> dict:
+        """forge_status for a relay-transport Forge offer.
+
+        The wallet's own proof, from the relay alone: the offer is
+        ``completed`` only when (a) every maker coin is spent on chain
+        AND (b) coins at the CAT payout puzzle hash (the CAT outer
+        puzzle over the approved receive inner hash) total at least
+        the exact sized ask.  Maker coins spent without that payout
+        proof read ``spent_unproven`` and the offer stays open — a
+        cancel also spends a maker coin, and spent pool tips alone
+        could be another trader's swap.  ``cancelled`` / ``expired``
+        are read from the local record and the chain together.
+        """
+        from spellbook import chia_relay
+        out = {"ok": True, "confirmed": False, "offer_status": "pending",
+               "pool_tips_spent": tips["tips_spent"], "proof": tips["proof"],
+               "detail": tips["detail"]}
+        if rec.get("chain") != chain:
+            return {"ok": False,
+                    "error": f"offer {offer_id} belongs to {rec.get('chain')}, "
+                             f"not {chain}"}
+        if rec.get("status") == "cancelled":
+            self._forge_mark_settled(offer_id)
+            out["offer_status"] = "cancelled"
+            return out
+        if rec.get("status") == "completed":
+            self._forge_mark_settled(offer_id)
+            out["confirmed"] = True
+            out["offer_status"] = "completed"
+            return out
+        try:
+            rpc = self._chia_relay_rpc(chia.NETWORKS[chain])
+            maker_ids = [mc["coin_id"] for mc in rec.get("maker_coins") or []]
+            if not maker_ids:
+                return {"ok": False,
+                        "error": f"offer {offer_id}: stored record names no "
+                                 "maker coins — cannot prove its status"}
+            states = self._read_coin_ids(chain, maker_ids)
+            by_id = {c.get("coin_id"): c for c in states.get("coins") or []}
+            missing = [cid for cid in maker_ids if cid not in by_id]
+            if missing:
+                return {"ok": False,
+                        "error": f"offer {offer_id}: the relay does not know "
+                                 f"maker coin {missing[0][:16]}… — cannot "
+                                 "prove its status"}
+            spent = [by_id[cid].get("spent_height") is not None
+                     for cid in maker_ids]
+            ask = sum(m for a, m in rec.get("requested") or [])
+            payout_ph = rec.get("cat_payout_ph")
+            paid = 0
+            if payout_ph:
+                paid = sum(int(c.get("amount_mojos", 0))
+                           for c in self._read_coins(chain, [payout_ph])
+                           if c.get("spent_height") is None)
+        except chia_relay.RelayError as e:
+            return {"ok": False, "error": f"offer {offer_id}: {e}"}
+        if all(spent) and paid >= ask and ask > 0:
+            self._offer_mark(offer_id, "completed", {})
+            self._forge_mark_settled(offer_id)
+            out["confirmed"] = True
+            out["offer_status"] = "completed"
+            return out
+        if all(spent):
+            out["offer_status"] = "spent_unproven"
+            return out
+        if any(spent):
+            out["offer_status"] = "spent_unproven"
+            return out
+        expires = int(rec.get("expires_at_second") or 0)
+        if expires and int(time.time()) >= expires:
+            self._offer_mark(offer_id, "expired", {})
+            self._forge_mark_settled(offer_id)
+            out["offer_status"] = "expired"
+            return out
+        return out
+
     def _execute_forge_swap(self, params: dict) -> dict:
         """Execute an approved Forge swap.
 
         Before the offer exists, every refusal is clean: guards and bounds;
         no open offer for the pair; a fresh quote from the router in the
         CURRENT config, which must be the router the human saw and must still
-        pay at least the approved minimum. After Sage makes the offer (own
-        coins, own payee, short expiry), nothing short of a proven settle is
-        a clean failure: the offer is recorded open and any other outcome is
+        pay at least the approved minimum. After the offer is made (Sage,
+        or locally on the relay transport — own coins, own payee, short
+        protocol expiry), nothing short of a proven settle is a clean
+        failure: the offer is recorded open and any other outcome is
         BroadcastUnknown — velocity consumed, never resent (R6, R9).
         """
         chain = params["chain"]
@@ -5795,15 +6008,24 @@ class Daemon:
             raise chia.SageError(
                 f"forge_swap: the route now pays {amount_out}, below the "
                 f"approved minimum {min_out} — nothing was signed")
-        rpc, _, _ = self._chia_sage_rpc(chain)
-        self._check_offer_balances(rpc, offered, fee)
         expires = int(time.time()) + self._forge_offer_ttl()
-        made = rpc.make_offer(
-            [{"asset": give, "amount_mojos": amount_in}],
-            [{"asset": take, "amount_mojos": amount_out}],
-            fee_mojos=fee, receive_address=params.get("receive_address"),
-            expires_at_second=expires)
-        offer_id, offer = made["offer_id"], made["offer"]
+        if self._forge_offer_transport() == "relay":
+            # Relay transport: the daemon builds and signs the offer
+            # locally from relay coin state — Sage is never consulted.
+            # A refusal here is clean: the offer does not exist yet and
+            # nothing has left the machine.
+            offer_id, offer = self._make_forge_offer_relay(
+                chain, give, take, amount_in, amount_out, fee, expires,
+                params)
+        else:
+            rpc, _, _ = self._chia_sage_rpc(chain)
+            self._check_offer_balances(rpc, offered, fee)
+            made = rpc.make_offer(
+                [{"asset": give, "amount_mojos": amount_in}],
+                [{"asset": take, "amount_mojos": amount_out}],
+                fee_mojos=fee, receive_address=params.get("receive_address"),
+                expires_at_second=expires)
+            offer_id, offer = made["offer_id"], made["offer"]
         self._in_flight = offer_id
         # From here the offer exists and is about to leave the machine.
         self._forge_mark_open(offer_id, chain, give, take, expires)

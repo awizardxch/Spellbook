@@ -5,9 +5,11 @@ puzzles (``chia_rs.run_chia_program``): the standard puzzle and the
 Chia 2.5.2 settlement mod.  A test that passes means the spends are
 consensus-valid by construction.
 
-Scope is native XCH only: CAT / NFT / DID / unknown-driver legs must
-fail closed (OfferError), never execute, and never be reinterpreted as
-XCH.
+Scope: offered legs and takes are native XCH only; CAT *requested*
+legs are supported for making (the XCH -> CAT Forge shape) with the
+canonical CAT settlement puzzle.  CAT offered legs, NFT / DID /
+unknown-driver legs and non-canonical CAT puzzles must fail closed
+(OfferError), never execute, and never be reinterpreted as XCH.
 
 Reference compatibility (verified byte-for-byte against
 chia-blockchain 2.5.2 during development):
@@ -571,12 +573,23 @@ def test_make_rejects_cat_offered_asset():
         )
 
 
-def test_make_rejects_cat_requested_asset():
+def test_make_rejects_cat_requested_without_inner_ph_memo():
+    """A CAT payment must carry [inner_ph] as its memos (the reference
+    wallet's form); a bare CAT payment is refused, never reinterpreted."""
     with pytest.raises(OfferError):
         make_offer(
             MASTER, NETWORK,
             offered=[("native", 400_000)],
             requested=[RequestedPayment("ab" * 32, std_index(9)[1], 250_000)],
+            xch_inputs=[xch_input(1, 1_000_000)],
+            change_ph=std_index(2)[1],
+        )
+    with pytest.raises(OfferError):
+        make_offer(
+            MASTER, NETWORK,
+            offered=[("native", 400_000)],
+            requested=[RequestedPayment("ab" * 32, std_index(9)[1], 250_000,
+                                        memos=[b"\x99" * 32])],
             xch_inputs=[xch_input(1, 1_000_000)],
             change_ph=std_index(2)[1],
         )
@@ -656,9 +669,151 @@ def test_parse_offer_rejects_nonstandard_maker_solution():
         parse_offer(enc)
 
 
-def test_announcement_for_asset_rejects_cat():
+def test_announcement_for_asset_rejects_unknown_asset():
     with pytest.raises(OfferError):
-        o.announcement_for_asset("ab" * 32, bytes(32), [])
+        o.announcement_for_asset("mystery", bytes(32), [])
+    with pytest.raises(OfferError):
+        o.announcement_for_asset("zz" * 32, bytes(32), [])
+
+
+# ---------------------------------------------------------------------------
+# CAT requested legs (XCH -> CAT): the relay Forge shape
+#
+# Fixed vectors below were verified against chia-blockchain's own
+# construction (cat_utils.construct_cat_puzzle + Offer.calculate_
+# announcements, chia 2.7.4): CAT_MOD_HASH, the CAT settlement puzzle
+# hash for asset "ab"*32, the announcement message for a fixed
+# nonce/payment, and the CAT payout puzzle hash over std_index(9).
+# ---------------------------------------------------------------------------
+
+CAT_ASSET = "ab" * 32
+FIXED_CAT_MOD_HASH = "37bef360ee858133b69d595a906dc45d01af50379dad515eb9518abb7c1d2a7a"
+FIXED_CAT_SETTLEMENT_PH = "97131887a46262fda444a087b70fcc890c66f6f3b1655e05e1320bbe127b9834"
+FIXED_CAT_PAYOUT_PH = "e900ab26e9b4e48d5a89ea84e91550faf0da5084321a00e3ed0d381117da2630"
+FIXED_CAT_OFFER_ID = "751d52334a230cf6145acc80f43fe288947f602f669ffc5f54ac9ab0849f1f47"
+
+
+def make_cat_offer(**kw):
+    """Deterministic 400k-XCH-for-250k-CAT offer (see FIXED_CAT_OFFER_ID)."""
+    recv = std_index(9)[1]
+    args = dict(
+        master_sk=MASTER,
+        network_id=NETWORK,
+        offered=[("native", 400_000)],
+        requested=[RequestedPayment(CAT_ASSET, recv, 250_000, memos=[recv])],
+        xch_inputs=[xch_input(1, 1_000_000)],
+        change_ph=std_index(2)[1],
+        fee=1_000,
+        expires_at_second=1893456000,
+    )
+    args.update(kw)
+    return make_offer(**args)
+
+
+def test_cat_constants_and_puzzle_hashes_match_reference_vectors():
+    assert o.CAT_MOD_HASH.hex() == FIXED_CAT_MOD_HASH
+    assert o.cat_settlement_puzzle_hash(CAT_ASSET).hex() == FIXED_CAT_SETTLEMENT_PH
+    # The s-expr form hashes to the precalc form.
+    assert cs.sha256tree(o.cat_settlement_puzzle(CAT_ASSET)).hex() == FIXED_CAT_SETTLEMENT_PH
+    assert o.cat_puzzle_hash(CAT_ASSET, std_index(9)[1]).hex() == FIXED_CAT_PAYOUT_PH
+    # The generic curry reproduces the canonical standard-puzzle curry.
+    wsk = cs.wallet_sk(MASTER, 3)
+    spk = cs.synthetic_pk(cs.pk_bytes(wsk))
+    assert o.curry_puzzle(cs.deser(cs.P2_DELEGATED_PUZZLE_OR_HIDDEN_PUZZLE), spk) == \
+        cs._standard_curry(spk)
+
+
+def test_cat_announcement_matches_reference_vector():
+    recv = std_index(9)[1]
+    nonce = bytes([0x11]) * 32
+    ph, msg = o.announcement_for_asset(
+        CAT_ASSET, nonce, [o.Payment(recv, 250_000, [recv])])
+    assert ph.hex() == FIXED_CAT_SETTLEMENT_PH
+    assert msg.hex() == "cead2bc4f577b5c2b612e3f4e3658cc2d16bd7212d9aa91144af335c788e40a3"
+
+
+def test_make_cat_requested_offer_round_trips():
+    built = make_cat_offer()
+    assert built.offer_id == FIXED_CAT_OFFER_ID
+    assert built.offered == [("native", 400_000)]
+    assert built.requested == [(CAT_ASSET, 250_000)]
+    parsed = parse_offer(built.offer_str)
+    assert parsed.offer_id == built.offer_id
+    summary = summarize_offer(parsed)
+    assert summary == {"offered": [("native", 400_000)],
+                       "requested": [(CAT_ASSET, 250_000)]}
+    payments = parsed.requested[CAT_ASSET]
+    assert len(payments) == 1
+    assert payments[0].puzzle_hash == std_index(9)[1]
+    assert payments[0].amount == 250_000
+    assert payments[0].memos == [std_index(9)[1]]
+    # The dummy spend carries the canonical CAT settlement reveal.
+    spends, _sig = o.parse_solutions_bundle(built.bundle_bytes)
+    dummies = [s for s in spends if s.coin.parent_coin_info == bytes(32)]
+    assert len(dummies) == 1
+    assert dummies[0].coin.puzzle_hash.hex() == FIXED_CAT_SETTLEMENT_PH
+    assert dummies[0].puzzle_reveal == cs.ser(o.cat_settlement_puzzle(CAT_ASSET))
+
+
+def test_make_cat_offer_spends_execute_with_cat_announcement_and_expiry():
+    built = make_cat_offer()
+    parsed = parse_offer(built.offer_str)
+    assert parsed.spends, "maker spends present"
+    for spend in parsed.spends:
+        conds = run(spend)
+        ops = [o._condition_args(c)[0] for c in conds]
+        # Every maker spend carries the protocol expiry (opcode 85).
+        assert 85 in ops
+        expiry = [o._atom_int(o._condition_args(c)[1][0])
+                  for c in conds if o._condition_args(c)[0] == 85]
+        assert expiry == [1893456000]
+    # The origin spend asserts exactly the recomputed CAT announcement.
+    origin = parsed.spends[0]
+    asserted = announcements(run(origin))
+    ph, msg = o.announcement_for_asset(
+        CAT_ASSET, parsed.nonce, parsed.requested[CAT_ASSET])
+    assert hashlib.sha256(ph + msg).digest() in asserted
+    assert_bundle_sigs(parsed.spends, parsed.signature)
+
+
+def test_make_offer_without_expiry_has_no_timelock_condition():
+    built = make_cat_offer(expires_at_second=None)
+    parsed = parse_offer(built.offer_str)
+    for spend in parsed.spends:
+        ops = [o._condition_args(c)[0] for c in run(spend)]
+        assert 85 not in ops
+
+
+def test_parse_rejects_noncanonical_cat_dummy_puzzle():
+    """A CAT-shaped dummy whose curry is not the canonical settlement
+    puzzle (wrong CAT mod hash argument) is refused, not reinterpreted."""
+    built = make_cat_offer()
+    spends, sig = o.parse_solutions_bundle(built.bundle_bytes)
+    bad_puzzle = cs.ser(o.curry_puzzle(
+        cs.deser(o.CAT_MOD), b"\x00" * 32, bytes.fromhex(CAT_ASSET),
+        cs.deser(o.OFFER_MOD)))
+    dummies = [s for s in spends if s.coin.parent_coin_info == bytes(32)]
+    fake_dummy = CoinSpend(
+        Coin(bytes(32), cs.sha256tree(cs.deser(bad_puzzle)), 0),
+        bad_puzzle, dummies[0].solution)
+    raw = o.serialize_bundle(
+        [fake_dummy] + [s for s in spends if s.coin.parent_coin_info != bytes(32)],
+        sig)
+    s = cs.bech32m_encode("offer", o.compress_offer(raw))
+    with pytest.raises(OfferError):
+        parse_offer(s)
+
+
+def test_take_refuses_cat_requested_offer():
+    built = make_cat_offer()
+    parsed = parse_offer(built.offer_str)
+    with pytest.raises(OfferError):
+        take_offer(
+            MASTER, NETWORK, parsed,
+            xch_inputs=[xch_input(4, 900_000)],
+            receive=[RequestedPayment("native", std_index(12)[1], 400_000)],
+            change_ph=std_index(5)[1],
+        )
 
 
 # ---------------------------------------------------------------------------

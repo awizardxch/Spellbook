@@ -208,10 +208,12 @@ confirm the backup when convenient.
 **3. Forge swaps (`forge_swap`, `forge_status`).** A bounded swap on the
 Forge, the Chia AMM: the agent names only chain, assets, the exact amount
 in, the minimum out and the fee; the daemon quotes from its configured
-router, always queues for the human, and on approval Sage builds the offer
-(docs/FORGE_SWAP.md). Optional config, all with defaults:
+router, always queues for the human, and on approval the wallet builds the
+offer (docs/FORGE_SWAP.md). Optional config, all with defaults:
 `chia.forge_responders`, `chia.forge_offer_ttl_seconds` (600),
-`chia.forge_max_fee_mojos` (0.01 XCH), `chia.forge_max_quote_drop_bps`
+`chia.forge_max_fee_mojos` (0.01 XCH), `chia.forge_offer_transport`
+(`"sage"`; `"relay"` builds XCH → CAT offers locally from Chia relay
+coin state, no Sage), `chia.forge_max_quote_drop_bps`
 (200 = 2%: how far under the quote you approved a swap may sign). Mainnet still needs
 `chia.mainnet_submit_enabled`. Nothing to do unless you trade on the Forge.
 

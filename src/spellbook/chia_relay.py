@@ -425,3 +425,81 @@ def wait_for_confirmation(rpc: RelayRpc, coin_id_hex: str,
         coin_id_hex,
         f"broadcast accepted but coin {coin_id_hex[:16]}… not confirmed "
         f"within {timeout_s}s — confirmation unknown; do not retry blindly")
+
+
+COINSET_BASES = {"mainnet": "https://api.coinset.org",
+                 "testnet11": "https://testnet11.api.coinset.org"}
+
+
+def _coin_id_hex(parent: str, ph: str, amount: int) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    h.update(bytes.fromhex(parent))
+    h.update(bytes.fromhex(ph))
+    # Chia coin name: sha256(parent || ph || CLVM-canonical amount)
+    b = amount.to_bytes((amount.bit_length() + 8) // 8, "big") if amount else b""
+    while len(b) > 1 and b[0] == 0 and not b[1] & 0x80:
+        b = b[1:]
+    h.update(b)
+    return h.hexdigest()
+
+
+class CoinsetReads:
+    """Read-only coin-state fallback (api.coinset.org) for when the relay
+    has no peers: status/cancel reads stay truthful instead of blind.
+    Never broadcasts; coin dicts match the relay's shape."""
+
+    def __init__(self, network: str):
+        if network not in COINSET_BASES:
+            raise RelayError(f"no coinset fallback for network {network!r}")
+        self._base = COINSET_BASES[network]
+        self.network = network
+
+    def _post(self, path: str, body: dict) -> dict:
+        import subprocess
+        try:
+            out = subprocess.run(
+                ["curl", "-s", "-m", "30", "-H", "Content-Type: application/json",
+                 "-d", json.dumps(body), f"{self._base}{path}"],
+                capture_output=True, timeout=40)
+        except Exception as e:
+            raise RelayError(f"coinset fallback unreachable: {e}") from e
+        try:
+            payload = json.loads(out.stdout.decode() or "null")
+        except (ValueError, UnicodeDecodeError):
+            payload = None
+        if not isinstance(payload, dict) or payload.get("success") is not True:
+            raise RelayError(f"coinset fallback refused {path}: "
+                             f"{str(payload)[:200]}")
+        return payload
+
+    @staticmethod
+    def _normalize(rec: dict) -> dict:
+        coin = rec["coin"]
+        parent = str(coin["parent_coin_info"]).removeprefix("0x")
+        ph = str(coin["puzzle_hash"]).removeprefix("0x")
+        amount = int(coin["amount"])
+        spent = rec.get("spent_block_index") or None
+        return {"coin_id": _coin_id_hex(parent, ph, amount),
+                "parent_coin_info": parent, "puzzle_hash": ph,
+                "amount_mojos": amount,
+                "created_height": rec.get("confirmed_block_index"),
+                "spent_height": spent if spent else None}
+
+    def coins(self, puzzle_hashes: list) -> list:
+        out = self._post("/get_coin_records_by_puzzle_hashes", {
+            "puzzle_hashes": [f"0x{ph}" for ph in puzzle_hashes],
+            "include_spent_coins": True})
+        return [self._normalize(r) for r in out.get("coin_records") or []]
+
+    def coin_ids(self, coin_id_hexes: list) -> dict:
+        coins, not_found = [], []
+        for cid in coin_id_hexes:
+            out = self._post("/get_coin_record_by_name",
+                             {"name": f"0x{cid}"})
+            rec = out.get("coin_record")
+            if not rec:
+                not_found.append(cid)
+            else:
+                coins.append(self._normalize(rec))
+        return {"coins": coins, "not_found": not_found}
