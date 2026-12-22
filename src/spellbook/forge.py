@@ -29,6 +29,7 @@ What this module will and will not do, because it sits next to custody:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import http.client
 import json
 import inspect
@@ -186,7 +187,8 @@ def _read(method: str, url: str, body: dict | None = None, timeout: int = 30,
             elif 200 <= status < 300 and payload is not None and payload.get("success") is not False:
                 return payload
             else:
-                detail = (payload or {}).get("error") or f"HTTP {status}"
+                detail = ((payload or {}).get("error") or (payload or {}).get("reason")
+                          or f"HTTP {status}")
                 raise ForgeError(f"Forge router refused ({url}): {str(detail)[:300]}")
         if attempt < len(READ_RETRY_DELAYS_SEC):
             sleep(READ_RETRY_DELAYS_SEC[attempt])
@@ -217,6 +219,55 @@ def quote(base: str, asset_in: str, asset_out: str, amount_in: int, read=None,
     return (read or _read)("POST", f"{base}/api/v1/agent/quote",
                 {"asset_in": asset_in, "asset_out": asset_out, "amount_in": str(amount_in),
                  "addresses": _rate_addresses(addresses)})
+
+
+# -- the fee proof: a wallet holding a listed NFT or token pays a lower router fee, once
+# it proves which addresses are its own (forge-ui docs/FORGE_FEE_LADDER.md)
+
+#: Most keys one kept proof may sign with (the router's MAX_REGISTER_KEYS).
+MAX_PROOF_KEYS = 20
+
+
+def _list_digest(items) -> str:
+    return hashlib.sha256(",".join(sorted(items)).encode()).hexdigest()
+
+
+def fee_proof_message(network: str, keys: list, payers: list, expires_at: int) -> str:
+    """The text the holding keys sign. Written here, never taken from the router: the
+    router's verifier reads these fields, so a different text would only be refused."""
+    expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at))
+    return "\n".join([
+        "The Forge - fee rate",
+        "",
+        "Prove these wallet addresses are yours, for the router's fee rate.",
+        "It authorizes nothing, spends nothing, and creates no transaction.",
+        "",
+        f"Network: {network}",
+        f"Keys:    {_list_digest(keys)}",
+        f"Payers:  {_list_digest(payers)}",
+        f"Expires: {expires}",
+    ])
+
+
+def holding_keys(base: str, keys: list, read=None) -> list:
+    """Which of the wallet's own public keys earn it a lower fee (none: the public rate)."""
+    answer = (read or _read)("POST", f"{base}/api/fee-rate",
+                             {"action": "holdings", "keys": list(keys)})
+    named = answer.get("keys")
+    if not isinstance(named, list) or len(named) > MAX_PROOF_KEYS:
+        raise ForgeError("the Forge router's holdings answer is malformed")
+    own = set(keys)
+    if any(k not in own for k in named) or len(set(named)) != len(named):
+        raise ForgeError("the Forge router asked for a proof by a key that is not ours")
+    return named
+
+
+def register_fee_proof(base: str, message: str, keys: list, payers: list,
+                       signature: str, read=None) -> None:
+    (read or _read)("POST", f"{base}/api/fee-rate", {
+        "action": "register",
+        "proof": {"scheme": "chip0002", "message": message, "keys": keys,
+                  "payers": payers, "signature": signature}})
 
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -316,18 +367,21 @@ def candidates(answer: dict, asset_in: str, asset_out: str, amount_in: int) -> l
 
 
 def size(base: str, asset_in: str, asset_out: str, amount_in: int, candidate: dict,
-         read=None, addresses=None) -> int:
+         read=None, addresses=None, preview=False) -> int:
     """What a wallet-built offer giving exactly ``amount_in`` must ask for on this
     route (``/api/v1/agent/size``: the payout less the router's fee). Refused unless
     the answer gives exactly ``amount_in`` of ``asset_in`` and asks for one positive
-    amount of ``asset_out`` -- the router sizes the request, never the give."""
+    amount of ``asset_out`` -- the router sizes the request, never the give.
+    ``preview``: price a fee discount that is not proven yet, for a quote no offer is
+    built from. Without it the router refuses to size an unproven discount."""
     answer = (read or _read)("POST", f"{base}/api/v1/agent/size", {
         "asset_in": asset_in, "asset_out": asset_out, "amount_in": str(amount_in),
         "settlement": {"venue": candidate["venue"], "body": candidate["settlement_body"]},
         # The ask is the payout less the fee AT THE WALLET'S RATE: the lane rates the
         # offer by its own coins, and an exempt or tiered wallet sized at the public rate
         # asks too little and is refused (testnet11 live run, 2026-10-17).
-        "addresses": _rate_addresses(addresses)})
+        "addresses": _rate_addresses(addresses),
+        **({"accept_unproven_rate": True} if preview else {})})
     sides = _sides({"offer": answer.get("offer"), "request": answer.get("request")})
     if sides is None:
         raise ForgeError("the Forge router's size answer is malformed")
@@ -340,15 +394,17 @@ def size(base: str, asset_in: str, asset_out: str, amount_in: int, candidate: di
 
 
 def pick_sized(base: str, answer: dict, asset_in: str, asset_out: str, amount_in: int,
-               read=None, addresses=None) -> dict | None:
+               read=None, addresses=None, preview=False, errors=None) -> dict | None:
     """The first of the best routes the router can size for a wallet-built offer.
     Returns {"amount_out" (what the offer asks for), "venue", "settlement_body",
-    "intent"}; None when none sizes."""
+    "intent"}; None when none sizes, with the reasons added to ``errors``."""
     for c in candidates(answer, asset_in, asset_out, amount_in)[:SIZE_ATTEMPTS]:
         try:
             amount_out = size(base, asset_in, asset_out, amount_in, c, read=read,
-                              addresses=addresses)
-        except ForgeError:
+                              addresses=addresses, preview=preview)
+        except ForgeError as e:
+            if errors is not None:
+                errors.append(str(e))
             continue
         return {"amount_out": amount_out, "venue": c["venue"],
                 "settlement_body": c["settlement_body"], "intent": c["intent"]}

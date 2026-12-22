@@ -28,6 +28,7 @@ import {
   type AgentAddresses,
   type Session,
 } from "@/lib/auth";
+import { readChiaNfts } from "@/lib/chia-nfts";
 import { catPuzzleHash, forgeUsdValue, resolveForgeAssets } from "@/lib/forge-assets";
 
 export const dynamic = "force-dynamic";
@@ -99,6 +100,8 @@ export interface ChainHolding {
   tokens: TokenHolding[];
   /** discovered NFTs (best-effort scan of the recent activity window) */
   nfts: NftHolding[];
+  /** watch addresses whose NFTs could not be read */
+  nftsFailed: number;
 }
 
 /** One fungible token held on a chain, aggregated across addresses. */
@@ -116,12 +119,15 @@ export interface TokenHolding {
   chartUrl: string | null;
 }
 
-/** One discovered NFT. Best-effort: recent inbound transfers only. */
+/** One discovered NFT. EVM is best-effort: recent inbound transfers only. */
 export interface NftHolding {
   contract: string;
   tokenId: string;
-  /** collection name when resolvable on-chain, else null */
+  /** EVM: collection name when resolvable on-chain. Chia: the NFT's name. */
   name: string | null;
+  /** Chia only */
+  collection?: string | null;
+  image?: string | null;
 }
 
 function toError(e: unknown): string {
@@ -1339,8 +1345,20 @@ export async function GET(req: Request): Promise<NextResponse> {
         tokens = [];
       }
 
-      // NFTs: best-effort ERC-721 discovery on EVM (recent window).
+      // NFTs: best-effort ERC-721 discovery on EVM (recent window),
+      // MintGarden's index on Chia.
       let nfts: NftHolding[] = [];
+      let nftsFailed = 0;
+      if (cfg.kind === "chia") {
+        const found = await readChiaNfts(
+          cfg.env,
+          slice
+            .map((a) => chiaAddressToPuzzleHash(a))
+            .filter((p): p is string => p !== null)
+        );
+        nfts = found.nfts;
+        nftsFailed = found.failed;
+      }
       if (cfg.kind === "evm") {
         try {
           nfts = await discoverEvmNfts(cfg, slice);
@@ -1377,6 +1395,7 @@ export async function GET(req: Request): Promise<NextResponse> {
         totalUsd,
         tokens,
         nfts,
+        nftsFailed,
       };
     })
   );

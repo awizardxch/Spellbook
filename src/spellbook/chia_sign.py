@@ -655,6 +655,13 @@ def sign_coin_spend(synthetic_sk_bytes: bytes, coin: tuple,
     return bytes(AugSchemeMPL.sign(sk, msg))
 
 
+def sign_chip0002_message(synthetic_sk_bytes: bytes, message: str) -> bytes:
+    """Sign text as a CHIP-0002 message. The "Chia Signed Message" prefix is
+    hashed in, so the signature can never authorize a coin spend."""
+    digest = sha256tree((b"Chia Signed Message", message.encode("utf-8")))
+    return bytes(AugSchemeMPL.sign(PrivateKey.from_bytes(synthetic_sk_bytes), digest))
+
+
 def aggregate_signatures(sigs: list) -> bytes:
     """Aggregate 96-byte BLS signatures into one 96-byte SpendBundle signature."""
     if not sigs:

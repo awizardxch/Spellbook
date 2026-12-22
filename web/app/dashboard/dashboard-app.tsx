@@ -31,6 +31,8 @@ interface NftHolding {
   contract: string;
   tokenId: string;
   name: string | null;
+  collection?: string | null;
+  image?: string | null;
 }
 
 /** One side of a Uniswap v4 pool key. */
@@ -105,6 +107,8 @@ interface Holding {
   /** fungible tokens, USD-desc (native is `total`/`unit`, always first) */
   tokens: TokenHolding[];
   nfts: NftHolding[];
+  /** watch addresses whose NFTs could not be read */
+  nftsFailed?: number;
   addresses: AddressHolding[];
 }
 
@@ -1218,11 +1222,26 @@ export default function DashboardApp({
                             key={`${h.wallet}:${n.contract}:${n.tokenId}`}
                             className="dash-nft"
                           >
+                            {n.image && (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                className="dash-nft-img"
+                                src={n.image}
+                                alt=""
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                              />
+                            )}
                             <WalletBadge wallet={h.wallet} />
                             <span className="dash-nft-name">
-                              {n.name ?? "Unknown collection"}
+                              {n.name ??
+                                (n.tokenId ? "Unknown collection" : "Unnamed NFT")}
                             </span>
-                            <span className="dash-sub">#{n.tokenId}</span>
+                            {(n.tokenId || n.collection) && (
+                              <span className="dash-sub">
+                                {n.tokenId ? `#${n.tokenId}` : n.collection}
+                              </span>
+                            )}
                             <code title={n.contract}>
                               {truncate(n.contract)}
                             </code>
@@ -1233,11 +1252,18 @@ export default function DashboardApp({
                   </div>
                 ) : (
                   <p className="dash-note">
-                    No NFTs found in the recent activity window. Discovery
-                    scans recent inbound transfers — older holdings may not
-                    appear.
+                    No NFTs found. On Chia, every address shown is checked. On
+                    Ethereum-type chains only recent transfers are, so older
+                    holdings may not appear.
                   </p>
                 )}
+                {viewTab === "nfts" &&
+                  selHoldings.some((h) => (h.nftsFailed ?? 0) > 0) && (
+                    <p className="dash-note">
+                      Some Chia NFTs could not be loaded right now, so this
+                      list may be incomplete. Refresh to try again.
+                    </p>
+                  )}
               </>
             ) : (
               <p className="dash-note">

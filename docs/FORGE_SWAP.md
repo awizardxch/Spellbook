@@ -172,10 +172,13 @@ any of them is refused. What the daemon does with it, in order:
 The Forge charges its router fee off the pool's payout, so the offer
 receives exactly what it asks for; anything above that and the rate's fee
 is refunded to the offer's own payment (T7 below: 48,329 + 399). A wallet
-holding listed NFTs or tokens earns a lower router rate by proving them
-with a signed fee-rate message (CHIP-0002, which `message_sign` produces);
-see the contract's "The fee rate a wallet earns". Without one, a trade pays
-at most the public rate it was quoted at.
+holding listed NFTs or tokens earns a lower router rate by proving which
+addresses are its own. The daemon does this itself, only for a swap the
+human approved: it writes the fee-rate text, signs it as a CHIP-0002 message
+(which cannot authorize a spend) with the holding keys, and registers it with
+the router. It expires within the offer's lifetime plus ten minutes. The quote
+before approval prices the discount without signing anything. If the proof is
+refused, no offer is made and the error says why.
 
 Tests: `tests/test_forge_swap.py` (bounds-only schema, config-pinned
 router, network check, always-queue, sizing, the wallet's rate, the

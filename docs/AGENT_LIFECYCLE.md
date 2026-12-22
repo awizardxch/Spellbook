@@ -143,6 +143,11 @@ Fixes for problems found in 0.3.4. Upgrade if you run it.
 - **The relay transport can sell CATs** (CAT to XCH, and CAT to CAT), not
   only buy them. Selling looks up each coin's parent at coinset.org, which
   the relay cannot answer, so it needs `chia.coinset_fallback` set to `true`.
+- **A listed NFT or token now lowers the Forge router fee.** Until now it
+  blocked the swap: "no executable ... route could be sized". After you
+  approve a swap, the wallet signs a short text proving its addresses, which
+  cannot move funds. An NFT must sit at an address the wallet scans
+  (`chia.relay_scan_indices`, the first 10 by default).
 - **A relay on the wrong network is refused again.**
 - **`forge_status` on the relay transport** calls a swap completed only when
   the block that spent the offer's coins also created the exact payout. An
