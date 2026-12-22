@@ -1802,14 +1802,21 @@ verify, install locally — per muse, per D1.
   never cached (#47); approve client waits out the execution window (#49).
   Release tags are bare `X.Y.Z` (what `spellbook-upgrade` accepts).
 
-- 2026-12-21 — v0.3.5 prepared (not yet released). Fixes to 0.3.4 (PR 132):
+- 2026-12-21 — v0.3.6 prepared (not yet released). Installer (PR 141): the
+  agent gets a root-owned copy of the commands outside the 0700 prefix, and a
+  failed agent check no longer ends a new install before the paper backup
+  steps. Steps: docs/AGENT_LIFECYCLE.md "0.3.6".
+
+- 2026-12-21 — v0.3.5 released, from c98b638. Fixes to 0.3.4 (PR 132):
   a relay on the wrong network is refused again; coinset.org reads are opt-in
   (`chia.coinset_fallback`); the relay transport sells CATs too (PR 136),
   with that setting on; a relay-transport swap is completed only with
   the exact payout in the block that spent the offer's coins; malformed
   requests are refused on Python 3.10/3.11 too; the installer's settings
-  check no longer blocks repairing a broken install. Dashboard (PRs 131, 133,
-  134): CAT balances, names and prices from the Forge lists. Steps:
+  check no longer blocks repairing a broken install; a listed NFT or token
+  lowers the Forge router fee through a proof signed after approval (PR 138).
+  Dashboard (PRs 131, 133, 134, 138): CAT balances, names and prices from the
+  Forge lists, and Chia NFTs. Steps:
   docs/AGENT_LIFECYCLE.md "0.3.5".
 
 - 2026-12-21 — v0.3.4 released, from 53d54be. Security review
