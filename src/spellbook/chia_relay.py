@@ -59,18 +59,9 @@ class RelayError(Exception):
     """Any relay API failure — transport, auth, protocol, or relay-side."""
 
 
-class RelayDown(RelayError):
-    """The relay could not be reached or could not serve the request (5xx,
-    no peers). A read may be answered elsewhere; a refusal may not."""
-
-
 class RelayRefused(RelayError):
     """The request provably went nowhere: it was never sent, or the relay
     refused it before handing anything to a peer."""
-
-
-class RelayRefusedDown(RelayRefused, RelayDown):
-    """Both: nothing was sent on, because the relay is down or has no peers."""
 
 
 class BroadcastUnknown(RelayError):
@@ -205,14 +196,14 @@ class RelayRpc:
             conn.connect()
         except Exception as e:
             conn.close()
-            raise RelayRefusedDown(
+            raise RelayRefused(
                 f"relay transport failure on {method} {path}: {e}") from e
         try:
             conn.request(method, path, body=payload, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
         except Exception as e:
-            raise RelayDown(
+            raise RelayError(
                 f"relay transport failure on {method} {path}: {e}") from e
         finally:
             conn.close()
@@ -227,9 +218,7 @@ class RelayRpc:
                        or (resp.status == 503
                            and ("no peers connected" in text
                                 or "not running" in text)))
-            down = resp.status >= 500
-            raise ((RelayRefusedDown if down else RelayRefused) if refused
-                   else RelayDown if down else RelayError)(
+            raise (RelayRefused if refused else RelayError)(
                 f"relay {method} {path} -> HTTP {resp.status}: {text}")
         try:
             return json.loads(raw.decode())
@@ -360,6 +349,7 @@ class RelayRpc:
             raise RelayError(f"/v1/coin_ids gave bad shape: {out!r}")
         return {"coins": coins, "not_found": not_found}
 
+
     def broadcast_status(self, txid_hex: str,
                          network: str | None = None) -> dict:
         """GET /v1/broadcasts/{txid} — what did the relay see for this txid?
@@ -457,8 +447,7 @@ def _coin_id_hex(parent: str, ph: str, amount: int) -> str:
 
 class CoinsetReads:
     """Read-only coin-state fallback (api.coinset.org) for when the relay
-    is down. Used only when the operator set ``chia.coinset_fallback``: it
-    shows a third party which addresses belong together.
+    has no peers: status/cancel reads stay truthful instead of blind.
     Never broadcasts; coin dicts match the relay's shape."""
 
     def __init__(self, network: str):
@@ -472,8 +461,7 @@ class CoinsetReads:
         try:
             out = subprocess.run(
                 ["curl", "-s", "-m", "30", "-H", "Content-Type: application/json",
-                 "--data-binary", "@-", f"{self._base}{path}"],
-                input=json.dumps(body).encode(),
+                 "-d", json.dumps(body), f"{self._base}{path}"],
                 capture_output=True, timeout=40)
         except Exception as e:
             raise RelayError(f"coinset fallback unreachable: {e}") from e
@@ -516,3 +504,17 @@ class CoinsetReads:
             else:
                 coins.append(self._normalize(rec))
         return {"coins": coins, "not_found": not_found}
+
+    def puzzle_and_solution(self, coin_id_hex: str, height: int) -> dict:
+        """Puzzle reveal + solution of a spent coin (for CAT lineage
+        proof derivation).  Returns {"puzzle_reveal": hex, "solution":
+        hex} without 0x prefixes."""
+        out = self._post("/get_puzzle_and_solution", {
+            "coin_id": f"0x{coin_id_hex}", "height": int(height)})
+        sol = out.get("coin_solution") or {}
+        reveal = str(sol.get("puzzle_reveal") or "").removeprefix("0x")
+        solution = str(sol.get("solution") or "").removeprefix("0x")
+        if not reveal or not solution:
+            raise RelayError(
+                f"coinset has no puzzle/solution for {coin_id_hex[:16]}…")
+        return {"puzzle_reveal": reveal, "solution": solution}

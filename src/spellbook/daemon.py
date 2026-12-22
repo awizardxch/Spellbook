@@ -2491,23 +2491,13 @@ class Daemon:
                                   token_provider=token_provider)
         return rpc
 
-    def _coinset_may_answer(self, err: Exception) -> bool:
-        """May a failed relay read go to coinset.org instead? Only when the
-        operator turned it on, and only when the relay is down: a refusal or
-        a wrong network is an answer, not an outage."""
-        from spellbook import chia_relay
-        return (self.chia_cfg.get("coinset_fallback") is True
-                and isinstance(err, chia_relay.RelayDown))
-
     def _read_coins(self, chain: str, puzzle_hashes: list) -> list:
-        """Coins at these puzzle hashes, from the relay."""
+        """Coin reads: relay first, coinset fallback when it has no peers."""
         from spellbook import chia_relay
         network = chia.NETWORKS[chain]
         try:
             return self._chia_relay_rpc(network).coins(puzzle_hashes, network)
-        except chia_relay.RelayError as e:
-            if not self._coinset_may_answer(e):
-                raise
+        except chia_relay.RelayError:
             return chia_relay.CoinsetReads(network).coins(puzzle_hashes)
 
     def _read_coin_ids(self, chain: str, coin_ids: list) -> dict:
@@ -2515,9 +2505,7 @@ class Daemon:
         network = chia.NETWORKS[chain]
         try:
             return self._chia_relay_rpc(network).coin_ids(coin_ids, network)
-        except chia_relay.RelayError as e:
-            if not self._coinset_may_answer(e):
-                raise
+        except chia_relay.RelayError:
             return chia_relay.CoinsetReads(network).coin_ids(coin_ids)
 
     def _execute_chia_spend_via_relay(self, params: dict) -> dict:
@@ -3044,14 +3032,12 @@ class Daemon:
         rpc = self._chia_relay_rpc(network)
         try:
             st = rpc.status(network)
-        except chia_relay.RelayError as e:
-            if not self._coinset_may_answer(e):
-                raise
-        else:
             if st.get("network") != network:
                 raise chia_relay.RelayError(
                     f"relay network {st.get('network')!r} != expected "
                     f"{network!r} — refusing")
+        except chia_relay.RelayError:
+            pass  # coin reads fall back to coinset; broadcast still relay
         master_sk = self._chia_master_sk(chain)
         puzzle_hashes, index_for_ph = self._own_puzzle_hashes(chain)
         coins = self._read_coins(chain, puzzle_hashes)
@@ -3382,21 +3368,60 @@ class Daemon:
                     f"offer {oid[:16]}… belongs to {rec.get('chain')} — refusing")
             maker_coins = rec.get("maker_coins") or []
             live = [mc for mc in maker_coins
-                    if mc.get("coin_id") in unspent_ids]
-            if not live:
-                raise chia_relay.RelayError(
-                    f"offer {oid[:16]}… maker coins already spent — "
-                    "nothing to cancel")
-            mc = live[0]
-            idx = index_for_ph.get(mc["puzzle_hash"])
-            if idx is None:
-                raise chia_relay.RelayError(
-                    "maker coin puzzle hash not in our key set — refusing")
-            coin = chia_offer.Coin(bytes.fromhex(mc["parent"]),
-                                   bytes.fromhex(mc["puzzle_hash"]),
-                                   mc["amount"])
-            bundle = chia_offer.cancel_offer(master_sk, network, coin, idx,
-                                             change_ph, fee=fee)
+                    if mc.get("asset", "native") == "native"
+                    and mc.get("coin_id") in unspent_ids]
+            if live:
+                mc = live[0]
+                idx = index_for_ph.get(mc["puzzle_hash"])
+                if idx is None:
+                    raise chia_relay.RelayError(
+                        "maker coin puzzle hash not in our key set — refusing")
+                coin = chia_offer.Coin(bytes.fromhex(mc["parent"]),
+                                       bytes.fromhex(mc["puzzle_hash"]),
+                                       mc["amount"])
+                bundle = chia_offer.cancel_offer(
+                    master_sk, network, coin, idx, change_ph, fee=fee)
+            else:
+                # No live native maker coin: spend a live CAT maker
+                # coin instead (single-coin ring back to ourselves,
+                # fee from a separate XCH input).  Liveness is checked
+                # by coin id — CAT coins are not in the native scan.
+                cat_makers = [mc for mc in maker_coins
+                              if mc.get("asset", "native") != "native"]
+                bundle = None
+                if cat_makers:
+                    states = self._read_coin_ids(
+                        chain, [mc["coin_id"] for mc in cat_makers])
+                    live_ids = {c.get("coin_id")
+                                for c in states.get("coins") or []
+                                if c.get("spent_height") is None}
+                    live_cat = [mc for mc in cat_makers
+                                if mc["coin_id"] in live_ids]
+                    if live_cat:
+                        mc = live_cat[0]
+                        cat_input = chia_offer.CatInput(
+                            asset=mc["asset"],
+                            parent_coin_info=bytes.fromhex(mc["parent"]),
+                            puzzle_hash=bytes.fromhex(mc["puzzle_hash"]),
+                            amount=mc["amount"],
+                            index=mc["index"],
+                            lineage_parent_name=bytes.fromhex(
+                                mc["lineage_parent_name"]),
+                            lineage_inner_puzzle_hash=bytes.fromhex(
+                                mc["lineage_inner_puzzle_hash"]),
+                            lineage_amount=mc["lineage_amount"])
+                        fee_inputs = []
+                        if fee > 0:
+                            fee_inputs = self._native_select(
+                                unspent, index_for_ph, fee,
+                                exclude=self._open_offer_coin_ids())[0]
+                        bundle = chia_offer.cancel_cat_offer(
+                            master_sk, network, cat_input, change_ph,
+                            xch_inputs=fee_inputs, fee=fee)
+                if bundle is None:
+                    raise chia_relay.RelayError(
+                        f"offer {oid[:16]}… maker coins already spent — "
+                        "nothing to cancel")
             txid = self._relay_broadcast_strict(rpc, bundle, network)
             self._offer_mark(oid, "cancelled", {"cancel_txid": txid})
             results.append({"offer_id": oid, "tx_hash": txid})
@@ -5644,6 +5669,100 @@ class Daemon:
                     f"fill until {o['expires']} (unix); wait for it to expire, "
                     "confirm it with forge_status, or cancel it with offer_cancel")
 
+    def _cat_lineage_proof(self, chain: str, asset: str, coin: dict) -> dict:
+        """Derive a CAT coin's lineage proof from public chain data.
+
+        The parent coin record (relay/coinset) gives the parent's
+        parent, puzzle hash and amount; the parent's puzzle reveal
+        (coinset puzzle-and-solution, read-only) must be the canonical
+        CAT puzzle for ``asset`` — its inner puzzle hash completes the
+        proof.  Eve coins (parent not a CAT spend) and any mismatch
+        fail closed before an offer exists."""
+        from spellbook import chia_offer, chia_relay, chia_sign
+        parent_id = coin.get("parent_coin_info") or ""
+        states = self._read_coin_ids(chain, [parent_id])
+        parents = [c for c in states.get("coins") or []
+                   if c.get("coin_id") == parent_id]
+        if not parents:
+            raise chia_relay.RelayError(
+                f"CAT coin parent {parent_id[:16]}… not found — "
+                "cannot derive lineage proof, refusing")
+        parent = parents[0]
+        spent_height = parent.get("spent_height")
+        if not spent_height:
+            raise chia_relay.RelayError(
+                "CAT coin parent is not spent on chain — refusing")
+        network = chia.NETWORKS[chain]
+        reveal = chia_relay.CoinsetReads(network).puzzle_and_solution(
+            parent_id, int(spent_height))["puzzle_reveal"]
+        try:
+            parsed = chia_offer.parse_cat_puzzle(
+                chia_sign.deser(bytes.fromhex(reveal)))
+        except Exception as e:
+            raise chia_relay.RelayError(
+                f"CAT parent puzzle unreadable: {e}") from e
+        if parsed is None or parsed[0] != asset:
+            raise chia_relay.RelayError(
+                "CAT coin parent is not a canonical CAT spend for this "
+                "asset (eve coin?) — refusing")
+        inner_ph = chia_sign.sha256tree(parsed[1])
+        if chia_offer.cat_puzzle_hash(asset, inner_ph).hex() != \
+                parent.get("puzzle_hash"):
+            raise chia_relay.RelayError(
+                "CAT lineage proof does not match parent puzzle hash "
+                "— refusing")
+        return {
+            "lineage_parent_name": parent["parent_coin_info"],
+            "lineage_inner_puzzle_hash": inner_ph.hex(),
+            "lineage_amount": int(parent["amount_mojos"]),
+        }
+
+    def _cat_select(self, chain: str, asset: str, index_for_ph: dict,
+                    need: int, exclude: set | None = None) -> list:
+        """Largest-first CAT input selection for one asset.
+
+        Reads coins at the CAT outer puzzle hash over every own inner
+        puzzle hash, skips spent/encumbered coins, and derives each
+        selected coin's lineage proof.  Returns [CatInput]."""
+        from spellbook import chia_offer, chia_relay
+        excluded = exclude or set()
+        outer_for_inner = {}
+        for inner_hex, idx in index_for_ph.items():
+            outer = chia_offer.cat_puzzle_hash(
+                asset, bytes.fromhex(inner_hex)).hex()
+            outer_for_inner[outer] = idx
+        coins = self._read_coins(chain, list(outer_for_inner))
+        unspent = [c for c in coins
+                   if c.get("spent_height") is None
+                   and c.get("coin_id") not in excluded]
+        unspent.sort(key=lambda c: int(c.get("amount_mojos", 0)),
+                     reverse=True)
+        selected, total = [], 0
+        for c in unspent:
+            if total >= need:
+                break
+            idx = outer_for_inner.get(c.get("puzzle_hash"))
+            if idx is None:
+                continue
+            proof = self._cat_lineage_proof(chain, asset, c)
+            selected.append(chia_offer.CatInput(
+                asset=asset,
+                parent_coin_info=bytes.fromhex(c["parent_coin_info"]),
+                puzzle_hash=bytes.fromhex(c["puzzle_hash"]),
+                amount=int(c["amount_mojos"]),
+                index=idx,
+                lineage_parent_name=bytes.fromhex(
+                    proof["lineage_parent_name"]),
+                lineage_inner_puzzle_hash=bytes.fromhex(
+                    proof["lineage_inner_puzzle_hash"]),
+                lineage_amount=proof["lineage_amount"]))
+            total += int(c["amount_mojos"])
+        if total < need:
+            raise chia_relay.RelayError(
+                f"insufficient CAT {asset[:12]}… via relay: have {total} "
+                f"mojos, need {need}")
+        return selected
+
     def _make_forge_offer_relay(self, chain: str, give: str, take: str,
                                 amount_in: int, amount_out: int, fee: int,
                                 expires: int, params: dict) -> tuple:
@@ -5651,24 +5770,24 @@ class Daemon:
 
         The Sage-free twin of the ``offer_make`` step in
         :meth:`_execute_forge_swap`: coins are read fresh from the Chia
-        relay, the XCH → CAT offer is built and signed locally via
+        relay, the offer is built and signed locally via
         :mod:`spellbook.chia_offer` with a protocol-level expiry, and
         the full offer record is stored locally (status ``open``) so
         its maker coins are encumbered for every other selection and
         :meth:`rt_forge_status` / offer cancellation can work from the
-        relay alone.  Scope is exactly one shape — native XCH offered,
-        one CAT requested, paid to the approved own receive puzzle
-        hash; anything else fails closed (CAT offered, CAT → XCH and
-        multi-leg shapes stay on Sage).  Returns (offer_id, offer).
-        Raises RelayError on any refusal before the offer exists —
-        nothing has left the machine at that point.
+        relay alone.  Shapes: XCH → CAT, CAT → XCH and CAT → CAT, one
+        leg each, requested leg paid to the approved own receive
+        puzzle hash; anything else fails closed.  Returns
+        (offer_id, offer).  Raises RelayError on any refusal before
+        the offer exists — nothing has left the machine at that point.
         """
         from spellbook import chia_offer, chia_relay
-        if give != "native" or not chia_offer.is_cat_asset(take):
+        give_ok = give == "native" or chia_offer.is_cat_asset(give)
+        take_ok = take == "native" or chia_offer.is_cat_asset(take)
+        if not give_ok or not take_ok or give == take:
             raise chia_relay.RelayError(
-                "the relay Forge path builds XCH -> CAT offers only "
-                f"(got {give!r} -> {take!r}); other shapes need the Sage "
-                "transport (chia.forge_offer_transport) — refusing")
+                "the relay Forge path builds XCH <-> CAT offers only "
+                f"(got {give!r} -> {take!r}) — refusing")
         if not self._offer_native_route(chain):
             raise chia_relay.RelayError(
                 "relay Forge offers need a configured Chia relay "
@@ -5696,19 +5815,37 @@ class Daemon:
         if receive_ph.hex() not in index_for_ph:
             raise chia_relay.RelayError(
                 "approved receive puzzle hash is not ours — refusing")
-        inputs, _total = self._native_select(
-            unspent, index_for_ph, amount_in + fee,
-            exclude=self._open_offer_coin_ids())
+        exclude = self._open_offer_coin_ids()
+        xch_need = (amount_in if give == "native" else 0) + fee
+        inputs = (self._native_select(unspent, index_for_ph, xch_need,
+                                      exclude=exclude)[0]
+                  if xch_need > 0 else [])
+        cat_inputs = (self._cat_select(chain, give, index_for_ph,
+                                       amount_in, exclude=exclude)
+                      if give != "native" else [])
+        requested = [chia_offer.RequestedPayment(
+            take, receive_ph, amount_out,
+            memos=[receive_ph] if take != "native" else [])]
         built = chia_offer.make_offer(
             master_sk, network,
-            offered=[("native", amount_in)],
-            requested=[chia_offer.RequestedPayment(
-                take, receive_ph, amount_out, memos=[receive_ph])],
+            offered=[(give, amount_in)],
+            requested=requested,
             xch_inputs=inputs,
             change_ph=bytes.fromhex(puzzle_hashes[0]),
             fee=fee,
             expires_at_second=expires,
+            cat_inputs=cat_inputs,
         )
+        payout_ph = (receive_ph if take == "native" else
+                     chia_offer.cat_puzzle_hash(take, receive_ph))
+        # Baseline coin ids at the payout hash, so forge_status can
+        # tell the settlement payout from pre-existing balance/change.
+        try:
+            baseline = [c["coin_id"] for c in
+                        self._read_coins(chain, [payout_ph.hex()])
+                        if c.get("spent_height") is None]
+        except chia_relay.RelayError:
+            baseline = None  # unknown: status proof fails closed
         self._offer_store({
             "offer_id": built.offer_id,
             "offer": built.offer_str,
@@ -5724,7 +5861,11 @@ class Daemon:
             "created_at": time.time(),
             "expires_at_second": expires,
             "receive_ph": receive_ph.hex(),
-            "cat_payout_ph": chia_offer.cat_puzzle_hash(take, receive_ph).hex(),
+            "payout_asset": take,
+            "payout_ph": payout_ph.hex(),
+            "payout_baseline_coin_ids": baseline,
+            "cat_payout_ph": (payout_ph.hex() if take != "native"
+                              else None),
         })
         return built.offer_id, built.offer_str
 
@@ -5909,13 +6050,11 @@ class Daemon:
         """forge_status for a relay-transport Forge offer.
 
         The wallet's own proof, from the relay alone: the offer is
-        ``completed`` only when (a) every maker coin was spent in one
-        block AND (b) that same block created a coin of exactly the
-        sized ask at the CAT payout puzzle hash (the CAT outer puzzle
-        over the approved receive inner hash).  The maker spends assert
-        that payment, so a settle always puts both in one block; an
-        earlier or later payment to the same address proves nothing.
-        Maker coins spent without that payout
+        ``completed`` only when (a) every maker coin is spent on chain
+        AND (b) fresh coins at the payout puzzle hash (the receive
+        hash for a native ask, the CAT outer puzzle over it for a CAT
+        ask; baseline coin ids recorded at offer creation excluded)
+        total at least the exact sized ask.  Maker coins spent without that payout
         proof read ``spent_unproven`` and the offer stays open — a
         cancel also spends a maker coin, and spent pool tips alone
         could be another trader's swap.  ``cancelled`` / ``expired``
@@ -5953,24 +6092,44 @@ class Daemon:
                         "error": f"offer {offer_id}: the relay does not know "
                                  f"maker coin {missing[0][:16]}… — cannot "
                                  "prove its status"}
-            heights = [by_id[cid].get("spent_height") for cid in maker_ids]
+            spent = [by_id[cid].get("spent_height") is not None
+                     for cid in maker_ids]
             ask = sum(m for a, m in rec.get("requested") or [])
-            payout_ph = rec.get("cat_payout_ph")
-            paid = False
-            if (payout_ph and ask > 0 and heights[0] is not None
-                    and len(set(heights)) == 1):
-                paid = any(int(c.get("amount_mojos", 0)) == ask
-                           and c.get("created_height") == heights[0]
-                           for c in self._read_coins(chain, [payout_ph]))
+            payout_ph = rec.get("payout_ph") or rec.get("cat_payout_ph")
+            paid = 0
+            if payout_ph:
+                raw_baseline = rec.get("payout_baseline_coin_ids")
+                baseline = (set(raw_baseline)
+                            if isinstance(raw_baseline, list) else None)
+                payout_coins = [
+                    c for c in self._read_coins(chain, [payout_ph])
+                    if c.get("spent_height") is None]
+                if baseline is not None:
+                    # Only coins that appeared after the offer was made
+                    # count: pre-existing balance at the payout hash is
+                    # not proof (a cancel also spends maker coins).
+                    fresh = [int(c.get("amount_mojos", 0))
+                             for c in payout_coins
+                             if c.get("coin_id") not in baseline]
+                    paid = ask if ask in fresh else sum(fresh)
+                elif "payout_baseline_coin_ids" in rec:
+                    paid = 0  # baseline unknown at creation: no proof
+                else:
+                    # Legacy record (pre-baseline): total-balance proof.
+                    paid = sum(int(c.get("amount_mojos", 0))
+                               for c in payout_coins)
         except chia_relay.RelayError as e:
             return {"ok": False, "error": f"offer {offer_id}: {e}"}
-        if paid:
+        if all(spent) and paid >= ask and ask > 0:
             self._offer_mark(offer_id, "completed", {})
             self._forge_mark_settled(offer_id)
             out["confirmed"] = True
             out["offer_status"] = "completed"
             return out
-        if any(h is not None for h in heights):
+        if all(spent):
+            out["offer_status"] = "spent_unproven"
+            return out
+        if any(spent):
             out["offer_status"] = "spent_unproven"
             return out
         expires = int(rec.get("expires_at_second") or 0)

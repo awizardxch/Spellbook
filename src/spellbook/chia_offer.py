@@ -32,12 +32,12 @@ Pipeline (mirrors the reference wallet):
   back to the wallet.  Spending any single maker input on-chain
   invalidates the whole offer (secure cancellation).
 
-Scope: **XCH inputs and offered legs are native XCH only**;
-``make_offer`` additionally accepts one or more **CAT requested legs**
-(the XCH → CAT shape a Forge swap needs), each identified by its
-64-hex asset id.  CAT *offered* legs stay refused: spending CAT coins
-needs ring spends, lineage proofs and TAIL handling, none of which
-this module implements.
+Scope: ``make_offer`` accepts native XCH and/or CAT **offered** legs
+(one ring per CAT asset; CAT inputs carry lineage proofs — eve coins
+and TAIL mint/melt are refused, ``extra_delta`` is always 0) and
+native XCH or CAT **requested** legs, so XCH → CAT, CAT → XCH and
+CAT → CAT Forge shapes all build locally.  Taking stays native-only
+(see above).
 
 Reference compatibility (verified byte-for-byte against
 chia-blockchain 2.5.2):
@@ -512,6 +512,36 @@ def cat_puzzle_hash(asset: str, inner_puzzle_hash: bytes) -> bytes:
          _atom_tree_hash(cat_asset_id(asset)), inner_puzzle_hash])
 
 
+
+def cat_puzzle(asset: str, inner_reveal: bytes):
+    """CAT outer puzzle s-expr over an inner puzzle reveal."""
+    return curry_puzzle(
+        cs.deser(CAT_MOD), CAT_MOD_HASH, cat_asset_id(asset),
+        cs.deser(inner_reveal))
+
+
+def parse_cat_puzzle(sexpr) -> tuple[str, object] | None:
+    """``(asset_id, inner_puzzle_sexpr)`` for a canonical CAT outer
+    puzzle reveal, else None.  Non-canonical CAT curries return None
+    so callers fail closed rather than reinterpret the driver."""
+    try:
+        mod, args = _parse_curry(sexpr)
+    except OfferError:
+        return None
+    if (
+        cs.ser(mod) != CAT_MOD
+        or len(args) != 3
+        or args[0] != CAT_MOD_HASH
+        or not isinstance(args[1], bytes)
+        or len(args[1]) != 32
+    ):
+        return None
+    asset = args[1].hex()
+    if cs.sha256tree(sexpr) != cat_puzzle_hash(asset, cs.sha256tree(args[2])):
+        return None
+    return asset, args[2]
+
+
 def _unquote(node):
     if not isinstance(node, tuple) or node[0] != b"\x01":
         raise OfferError("expected a quoted curry argument")
@@ -735,8 +765,40 @@ def asserted_puzzle_announcements(conditions: list) -> list[bytes]:
     return out
 
 
+def cat_spend_inner_conditions(spend: "CoinSpend") -> tuple[str, list] | None:
+    """``(asset, inner_conditions)`` for a canonical CAT ring spend
+    whose inner puzzle is a standard wallet puzzle, else None.
+
+    The CAT solution is ``(inner_solution lineage_proof next_coin_id
+    this_coin_info prev_coin_proof prev_subtotal extra_delta)``; the
+    inner solution must be the standard shape.  Anything else (eve /
+    TAIL shapes, non-standard inners, malformed rings) returns None
+    so callers fail closed."""
+    try:
+        parsed = parse_cat_puzzle(cs.deser(spend.puzzle_reveal))
+    except Exception:
+        return None
+    if parsed is None:
+        return None
+    asset, _inner = parsed
+    try:
+        fields = _sexpr_as_list(cs.deser(spend.solution))
+    except Exception:
+        return None
+    if len(fields) != 7:
+        return None
+    inner_conds = parse_standard_solution(cs.ser(fields[0]))
+    if inner_conds is None:
+        return None
+    return asset, inner_conds
+
+
 def conditions_of_spend(spend: "CoinSpend") -> list:
-    """Condition s-exprs of a spend (standard XCH shape only)."""
+    """Condition s-exprs of a spend: the standard conditions, or the
+    inner conditions of a canonical CAT ring spend."""
+    cat = cat_spend_inner_conditions(spend)
+    if cat is not None:
+        return cat[1]
     return parse_conditions(spend.solution)
 
 
@@ -952,8 +1014,10 @@ def parse_offer(offer_str: str) -> ParsedOffer:
             requested[asset] = payments
             requested_groups[asset] = groups
         else:
-            # Fail closed on non-XCH drivers before anything else.
-            parse_conditions(spend.solution)
+            # Fail closed on unknown drivers before anything else:
+            # standard XCH spends and canonical CAT ring spends only.
+            if cat_spend_inner_conditions(spend) is None:
+                parse_conditions(spend.solution)
             maker_spends.append(spend)
     if not requested:
         raise OfferError("offer has no requested payments")
@@ -976,22 +1040,24 @@ def summarize_offer(parsed: ParsedOffer) -> dict:
 
     Returns ``{"offered": [(asset, amount)], "requested": [(asset, amount)]}``
     where the maker offers ``offered`` and requests ``requested``.
-    Offered legs are native XCH; requested legs are native XCH or CAT
-    ids; anything else already failed closed in :func:`parse_offer`.
+    Offered legs are native XCH and/or CAT ids (a CAT leg's settlement
+    output is the inner CREATE_COIN to the settlement mod hash inside
+    its ring spends); requested legs are native XCH or CAT ids;
+    anything else already failed closed in :func:`parse_offer`.
     """
     offered: dict[str, int] = {}
     for spend in parsed.spends:
-        conditions = parse_conditions(spend.solution)
-        total = 0
-        for ph, amount in create_coin_outputs(conditions):
-            if ph == OFFER_MOD_HASH:
-                total += amount
-        if total <= 0:
-            raise OfferError(
-                f"maker spend {spend.coin.coin_id().hex()[:16]}… creates no "
-                "native settlement output"
-            )
-        offered["native"] = offered.get("native", 0) + total
+        cat = cat_spend_inner_conditions(spend)
+        asset = cat[0] if cat is not None else "native"
+        conditions = cat[1] if cat is not None else parse_conditions(spend.solution)
+        total = sum(
+            amount for ph, amount in create_coin_outputs(conditions)
+            if ph == OFFER_MOD_HASH
+        )
+        if total > 0:
+            offered[asset] = offered.get(asset, 0) + total
+    if not offered:
+        raise OfferError("maker spends create no settlement output")
     requested = {
         asset: sum(p.amount for p in payments)
         for asset, payments in parsed.requested.items()
@@ -1085,6 +1151,33 @@ class XchInput:
         return Coin(self.parent_coin_info, self.puzzle_hash, self.amount)
 
 
+
+@dataclass(frozen=True)
+class CatInput:
+    """A CAT coin owned by the wallet, with its lineage proof.
+
+    ``puzzle_hash`` is the CAT outer puzzle hash over the wallet inner
+    puzzle at derivation ``index``.  The lineage proof names the parent
+    coin: ``lineage_parent_name`` is the parent's parent coin info,
+    ``lineage_inner_puzzle_hash`` the parent's inner puzzle hash (e.g.
+    OFFER_MOD_HASH for a settlement-created coin), ``lineage_amount``
+    the parent's amount.  Together they must reconstruct
+    ``parent_coin_info``; eve coins (no inner hash) are refused.
+    """
+
+    asset: str  # 64-hex CAT asset id
+    parent_coin_info: bytes
+    puzzle_hash: bytes
+    amount: int
+    index: int
+    lineage_parent_name: bytes
+    lineage_inner_puzzle_hash: bytes
+    lineage_amount: int
+
+    def coin(self) -> Coin:
+        return Coin(self.parent_coin_info, self.puzzle_hash, self.amount)
+
+
 @dataclass(frozen=True)
 class RequestedPayment:
     """One payment the maker wants to receive: (puzzle_hash, amount).
@@ -1155,6 +1248,43 @@ def _check_xch_input(master_sk: bytes, inp: XchInput) -> tuple[bytes, bytes]:
     return reveal, ssk
 
 
+
+def _check_cat_input(master_sk: bytes, inp: CatInput) -> tuple[bytes, bytes, bytes]:
+    """Verify a CAT input is really ours; return (outer_reveal, inner_ph, synth_sk).
+
+    The outer puzzle hash must be the CAT puzzle over the standard (or
+    legacy) inner puzzle at ``index`` for ``asset``, and the lineage
+    proof must reconstruct the coin's parent.  Eve coins and any
+    mismatch fail closed."""
+    asset = asset_key(inp.asset) if is_cat_asset(inp.asset) else None
+    if asset is None:
+        raise OfferError(f"bad CAT input asset {inp.asset!r} — refusing")
+    if len(inp.parent_coin_info) != 32 or inp.amount <= 0:
+        raise OfferError("bad CAT input coin")
+    if (len(inp.lineage_parent_name) != 32
+            or len(inp.lineage_inner_puzzle_hash) != 32
+            or inp.lineage_amount <= 0):
+        raise OfferError(
+            "CAT input lineage proof incomplete (eve coins unsupported) "
+            "— refusing")
+    parent_id = cs.coin_id(
+        inp.lineage_parent_name,
+        cat_puzzle_hash(asset, inp.lineage_inner_puzzle_hash),
+        inp.lineage_amount)
+    if parent_id != inp.parent_coin_info:
+        raise OfferError(
+            f"CAT input {inp.coin().coin_id().hex()[:16]}… lineage proof "
+            "does not reconstruct its parent — refusing")
+    for legacy in (False, True):
+        inner_reveal, inner_ph, ssk = _standard_inner(
+            master_sk, inp.index, legacy=legacy)
+        if cat_puzzle_hash(asset, inner_ph) == inp.puzzle_hash:
+            return cs.ser(cat_puzzle(asset, inner_reveal)), inner_ph, ssk
+    raise OfferError(
+        f"CAT input {inp.coin().coin_id().hex()[:16]}… is not locked to "
+        f"derivation index {inp.index} — refusing")
+
+
 def _inner_create_coin(ph: bytes, amount: int):
     return cs._list([cs.int_to_bytes(_CREATE_COIN), ph, cs.int_to_bytes(amount)])
 
@@ -1189,8 +1319,8 @@ def _validate_legs(
 ) -> dict[str, int]:
     """Leg validation; anything outside the supported shape fails closed.
 
-    Offered legs are native XCH only (CAT offered needs CAT coin
-    spends — not implemented).  Requested legs may be native XCH or a
+    Offered legs are native XCH and/or CAT asset ids.  Requested legs
+    may be native XCH or a
     CAT asset id; a CAT payment must pay the wallet's inner puzzle hash
     and carry it as its sole memo (the reference wallet's form).
     """
@@ -1200,15 +1330,17 @@ def _validate_legs(
         raise OfferError("offer must request something")
     offered_map: dict[str, int] = {}
     for asset, amt in offered:
-        if asset != "native":
+        if asset != "native" and not is_cat_asset(asset):
             raise OfferError(
-                f"unsupported offered asset {asset!r}: native XCH only — refusing"
+                f"unsupported offered asset {asset!r}: native XCH or a "
+                "CAT asset id only — refusing"
             )
+        key = asset_key(asset)
         if amt <= 0:
             raise OfferError("offered amounts must be positive")
-        if asset in offered_map:
+        if key in offered_map:
             raise OfferError(f"duplicate offered asset {asset!r}")
-        offered_map[asset] = amt
+        offered_map[key] = amt
     seen_req: set[str] = set()
     for r in requested:
         key = asset_key(r.asset) if (r.asset == "native" or is_cat_asset(r.asset)) else None
@@ -1247,12 +1379,20 @@ def _build_side(
     change_ph: bytes | None,
     fee: int,
     expires_at_second: int | None = None,
+    cat_inputs: list[CatInput] | None = None,
 ) -> dict:
     """Build one side of an offer (maker side or taker side).
 
     Returns a dict with: spends, signatures, settlement (asset ->
     [settlement Coins created]), groups (asset -> [notarized group
-    sexprs]), nonce.
+    sexprs]), nonce, maker_coins (per-spend metadata incl. asset).
+
+    Offered legs may be native XCH and/or CATs (one ring per CAT
+    asset: the ring origin creates the CAT settlement coin and CAT
+    change, the other ring coins consolidate).  ``change_ph`` is the
+    wallet inner puzzle hash receiving XCH change and (wrapped) CAT
+    change.  XCH inputs are required only when a native leg is offered
+    or a fee is paid.
 
     ``expires_at_second``: when set, EVERY spend of the side carries
     ASSERT_BEFORE_SECONDS_ABSOLUTE for it, so the signed side cannot
@@ -1268,26 +1408,55 @@ def _build_side(
     ):
         raise OfferError("expires_at_second must be a positive unix timestamp")
     offered_map = _validate_legs(offered, requested)
+    cat_inputs = list(cat_inputs or [])
 
     xch_checked = [(inp, *_check_xch_input(master_sk, inp)) for inp in xch_inputs]
+    cat_checked = [(inp, *_check_cat_input(master_sk, inp)) for inp in cat_inputs]
+    # No coin may appear twice across inputs.
+    all_ids = [inp.coin().coin_id() for inp, *_ in xch_checked + cat_checked]
+    if len(set(all_ids)) != len(all_ids):
+        raise OfferError("duplicate input coin — refusing")
 
     # Coverage.
     xch_total = sum(inp.amount for inp, _, _ in xch_checked)
     native_offered = offered_map.get("native", 0)
-    if not xch_checked:
-        raise OfferError("offer needs at least one XCH input")
-    if change_ph is None:
-        raise OfferError("XCH change puzzle hash required with XCH inputs")
     need_xch = native_offered + fee
+    if need_xch > 0 and not xch_checked:
+        raise OfferError("offer needs at least one XCH input")
     if xch_total < need_xch:
         raise OfferError(
             f"XCH inputs cover {xch_total}, need {need_xch} (offered + fee)"
         )
-    if native_offered == 0 and fee == 0:
+    if xch_checked and native_offered == 0 and fee == 0:
         raise OfferError("XCH inputs with no native leg and no fee — refusing")
+    cat_by_asset: dict[str, list] = {}
+    for entry in cat_checked:
+        cat_by_asset.setdefault(asset_key(entry[0].asset), []).append(entry)
+    for asset, entries in cat_by_asset.items():
+        if asset not in offered_map:
+            raise OfferError(
+                f"CAT inputs for {asset[:12]}… with no offered leg — refusing")
+    for asset, amt in offered_map.items():
+        if asset == "native":
+            continue
+        total = sum(inp.amount for inp, *_ in cat_by_asset.get(asset, []))
+        if total < amt:
+            raise OfferError(
+                f"CAT inputs for {asset[:12]}… cover {total}, need {amt}")
+    if not xch_checked and not cat_checked:
+        raise OfferError("offer needs at least one input coin")
+    xch_change = xch_total - native_offered - fee
+    cat_change = {
+        asset: sum(inp.amount for inp, *_ in entries) - offered_map[asset]
+        for asset, entries in cat_by_asset.items()
+    }
+    if change_ph is None and (xch_change > 0 or any(cat_change.values())):
+        raise OfferError("change puzzle hash required when change is due")
+    if change_ph is not None and len(change_ph) != 32:
+        raise OfferError("bad change puzzle hash")
 
     # Shared nonce over ALL side coins (reference: notarize_payments).
-    all_coins = [inp.coin() for inp, _, _ in xch_checked]
+    all_coins = [inp.coin() for inp, *_ in xch_checked + cat_checked]
     nonce = offer_nonce(all_coins)
 
     requested_by_asset: dict[str, list[Payment]] = {}
@@ -1309,8 +1478,84 @@ def _build_side(
     spends: list[CoinSpend] = []
     signatures: list[bytes] = []
     settlement: dict[str, list[Coin]] = {}
+    maker_coins: list[dict] = []
     first_spend = True
+    expiry_cond = (
+        _assert_before_seconds_absolute_cond(expires_at_second)
+        if expires_at_second is not None else None
+    )
 
+    def _take_announcements(conds: list) -> None:
+        nonlocal first_spend
+        if first_spend:
+            conds.extend(announcements)
+            first_spend = False
+
+    # --- CAT rings: origin creates settlement + change, others consolidate.
+    # Solution: (inner_solution lineage_proof next_coin_id this_coin_info
+    # prev_coin_proof prev_subtotal extra_delta), extra_delta always 0
+    # (no TAIL mint/melt).  prev_subtotal is the ring total less the
+    # cumulative amount up to and including this coin — the value that
+    # makes the ring announcements chain (verified against the real
+    # CAT mod in the tests).
+    for asset in sorted(cat_by_asset):
+        entries = sorted(cat_by_asset[asset],
+                         key=lambda t: t[0].coin().coin_id())
+        ring_total = sum(inp.amount for inp, *_ in entries)
+        cumulative = 0
+        for pos, (inp, outer_reveal, inner_ph, ssk) in enumerate(entries):
+            coin = inp.coin()
+            cumulative += inp.amount
+            if pos == 0:
+                conds = [_inner_create_coin(OFFER_MOD_HASH, offered_map[asset])]
+                settlement.setdefault(asset, []).append(
+                    Coin(coin.coin_id(),
+                         cat_settlement_puzzle_hash(asset),
+                         offered_map[asset]))
+                if cat_change[asset] > 0:
+                    assert change_ph is not None
+                    conds.append(_inner_create_coin(change_ph, cat_change[asset]))
+                _take_announcements(conds)
+            else:
+                conds = []
+            if expiry_cond is not None:
+                conds.append(expiry_cond)
+            conditions = cs._list(conds)
+            prev_inp, _pr, prev_inner_ph, _ps = entries[pos - 1]
+            next_coin = entries[(pos + 1) % len(entries)][0].coin()
+            solution = cs.ser(cs._list([
+                cs.deser(_standard_solution(conditions)),
+                cs._list([inp.lineage_parent_name,
+                          inp.lineage_inner_puzzle_hash,
+                          cs.int_to_bytes(inp.lineage_amount)]),
+                next_coin.coin_id(),
+                cs._list([coin.parent_coin_info, coin.puzzle_hash,
+                          cs.int_to_bytes(coin.amount)]),
+                cs._list([prev_inp.parent_coin_info, prev_inner_ph,
+                          cs.int_to_bytes(prev_inp.amount)]),
+                cs.int_to_bytes(ring_total - cumulative),
+                cs.int_to_bytes(0),
+            ]))
+            sig = cs.sign_coin_spend(
+                ssk,
+                (coin.parent_coin_info, coin.puzzle_hash, coin.amount),
+                conditions, network_id)
+            spends.append(CoinSpend(coin, outer_reveal, solution))
+            signatures.append(sig)
+            maker_coins.append({
+                "coin_id": coin.coin_id().hex(),
+                "asset": asset,
+                "amount": coin.amount,
+                "parent": coin.parent_coin_info.hex(),
+                "puzzle_hash": coin.puzzle_hash.hex(),
+                "index": inp.index,
+                "lineage_parent_name": inp.lineage_parent_name.hex(),
+                "lineage_inner_puzzle_hash":
+                    inp.lineage_inner_puzzle_hash.hex(),
+                "lineage_amount": inp.lineage_amount,
+            })
+
+    # --- XCH spends: origin coin creates all outputs, others consolidate.
     def _sign_standard(
         reveal: bytes, ssk: bytes, coin: Coin, conditions
     ) -> tuple[CoinSpend, bytes]:
@@ -1325,13 +1570,7 @@ def _build_side(
         )
         return CoinSpend(coin, reveal, solution), sig
 
-    # --- XCH spends: origin coin creates all outputs, others consolidate.
     xch_sorted = sorted(xch_checked, key=lambda t: t[0].coin().coin_id())
-    xch_change = xch_total - native_offered - fee
-    expiry_cond = (
-        _assert_before_seconds_absolute_cond(expires_at_second)
-        if expires_at_second is not None else None
-    )
     for pos, (inp, reveal, ssk) in enumerate(xch_sorted):
         coin = inp.coin()
         if pos == 0:
@@ -1346,9 +1585,7 @@ def _build_side(
                 conds.append(_inner_create_coin(change_ph, xch_change))
             if fee > 0:
                 conds.append(_reserve_fee_cond(fee))
-            if first_spend:
-                conds.extend(announcements)
-                first_spend = False
+            _take_announcements(conds)
             if expiry_cond is not None:
                 conds.append(expiry_cond)
             conditions = cs._list(conds)
@@ -1361,6 +1598,14 @@ def _build_side(
         spend, sig = _sign_standard(reveal, ssk, coin, conditions)
         spends.append(spend)
         signatures.append(sig)
+        maker_coins.append({
+            "coin_id": coin.coin_id().hex(),
+            "asset": "native",
+            "amount": coin.amount,
+            "parent": coin.parent_coin_info.hex(),
+            "puzzle_hash": coin.puzzle_hash.hex(),
+            "index": inp.index,
+        })
 
     return {
         "spends": spends,
@@ -1368,6 +1613,7 @@ def _build_side(
         "settlement": settlement,
         "groups": groups,
         "nonce": nonce,
+        "maker_coins": maker_coins,
     }
 
 
@@ -1381,13 +1627,15 @@ def make_offer(
     fee: int = 0,
     offer_prefix: str = "offer",
     expires_at_second: int | None = None,
+    cat_inputs: list[CatInput] | None = None,
 ) -> BuiltOffer:
     """Build and locally sign an offer (nothing is broadcast).
 
-    ``offered``: [(asset, amount)] the maker gives — ``"native"`` only.
+    ``offered``: [(asset, amount)] the maker gives — ``"native"`` and/or
+    CAT asset ids (CAT legs need matching ``cat_inputs``).
     ``requested``: payments the maker wants to receive — native XCH or
-    CAT legs (see :class:`RequestedPayment`).  ``change_ph``: XCH change
-    puzzle hash (required).  ``fee`` is paid from XCH inputs.
+    CAT legs (see :class:`RequestedPayment`).  ``change_ph``: inner
+    change puzzle hash.  ``fee`` is paid from XCH inputs.
     ``expires_at_second`` puts the expiry condition on every maker
     spend (see :func:`_build_side`).
     """
@@ -1395,6 +1643,7 @@ def make_offer(
         master_sk, network_id, offered, requested,
         xch_inputs, change_ph, fee,
         expires_at_second=expires_at_second,
+        cat_inputs=cat_inputs,
     )
     # Dummy settlement spends (reference: Offer.to_spend_bundle).  A
     # CAT requested leg's dummy spend carries the canonical CAT
@@ -1413,22 +1662,13 @@ def make_offer(
         cs.aggregate_signatures(side["signatures"]),
     )
     offer_str = cs.bech32m_encode(offer_prefix, compress_offer(bundle_bytes))
-    maker_coins = [
-        {
-            "coin_id": s.coin.coin_id().hex(),
-            "asset": "native",
-            "amount": s.coin.amount,
-            "parent": s.coin.parent_coin_info.hex(),
-            "puzzle_hash": s.coin.puzzle_hash.hex(),
-        }
-        for s in side["spends"]
-    ]
+    maker_coins = side["maker_coins"]
     return BuiltOffer(
         offer_str=offer_str,
         offer_id=offer_id_for_bundle(bundle_bytes),
         bundle_bytes=bundle_bytes,
         maker_coins=maker_coins,
-        offered=sorted(offered),
+        offered=sorted((asset_key(a), m) for a, m in offered),
         requested=sorted((asset_key(r.asset), r.amount) for r in requested),
         nonce=side["nonce"],
     )
@@ -1443,11 +1683,16 @@ def _settlement_coins(spends: list[CoinSpend]) -> dict[str, list[Coin]]:
     """Settlement outputs created by a side's spends, grouped by asset.
 
     Coins are identified by parsing CREATE_COIN conditions whose target
-    is the side's settlement puzzle hash (OFFER_MOD_HASH).
+    is the settlement mod hash (OFFER_MOD_HASH) — for a CAT ring spend
+    that inner target wraps to the CAT settlement puzzle hash.
     """
     out: dict[str, list[Coin]] = {}
     for spend in spends:
-        conds = conditions_of_spend(spend)
+        cat = cat_spend_inner_conditions(spend)
+        asset = cat[0] if cat is not None else "native"
+        settle_ph = (cat_settlement_puzzle_hash(asset)
+                     if cat is not None else OFFER_MOD_HASH)
+        conds = cat[1] if cat is not None else conditions_of_spend(spend)
         for cond in conds:
             opcode, args = _condition_args(cond)
             if (
@@ -1455,8 +1700,8 @@ def _settlement_coins(spends: list[CoinSpend]) -> dict[str, list[Coin]]:
                 and len(args) >= 2
                 and args[0] == OFFER_MOD_HASH
             ):
-                out.setdefault("native", []).append(
-                    Coin(spend.coin.coin_id(), OFFER_MOD_HASH, _atom_int(args[1]))
+                out.setdefault(asset, []).append(
+                    Coin(spend.coin.coin_id(), settle_ph, _atom_int(args[1]))
                 )
     return out
 
@@ -1644,3 +1889,75 @@ def cancel_offer(
         conditions, network_id,
     )
     return serialize_bundle([CoinSpend(coin, reveal, solution)], sig)
+
+
+def cancel_cat_offer(
+    master_sk: bytes,
+    network_id: str,
+    cat_input: CatInput,
+    change_inner_ph: bytes,
+    xch_inputs: list[XchInput] | None = None,
+    fee: int = 0,
+) -> bytes:
+    """Securely cancel our own CAT offer by spending one maker CAT coin.
+
+    The CAT coin is spent in a single-coin ring back to our own inner
+    puzzle hash (full amount — CAT value is conserved); ``fee`` is paid
+    from ``xch_inputs`` (change back to ``change_inner_ph``).  Spending
+    any single maker input on-chain invalidates the whole offer.
+    Returns the serialized broadcast-ready SpendBundle.  Nothing is
+    broadcast here."""
+    if len(change_inner_ph) != 32 or fee < 0:
+        raise OfferError("bad cancel params")
+    outer_reveal, _inner_ph, ssk = _check_cat_input(master_sk, cat_input)
+    coin = cat_input.coin()
+    conds = [_inner_create_coin(change_inner_ph, coin.amount)]
+    conditions = cs._list(conds)
+    solution = cs.ser(cs._list([
+        cs.deser(_standard_solution(conditions)),
+        cs._list([cat_input.lineage_parent_name,
+                  cat_input.lineage_inner_puzzle_hash,
+                  cs.int_to_bytes(cat_input.lineage_amount)]),
+        coin.coin_id(),
+        cs._list([coin.parent_coin_info, coin.puzzle_hash,
+                  cs.int_to_bytes(coin.amount)]),
+        cs._list([cat_input.parent_coin_info, _inner_ph,
+                  cs.int_to_bytes(coin.amount)]),
+        cs.int_to_bytes(0),
+        cs.int_to_bytes(0),
+    ]))
+    spends = [CoinSpend(coin, outer_reveal, solution)]
+    signatures = [cs.sign_coin_spend(
+        ssk, (coin.parent_coin_info, coin.puzzle_hash, coin.amount),
+        conditions, network_id)]
+    xch_inputs = list(xch_inputs or [])
+    if fee > 0:
+        if not xch_inputs:
+            raise OfferError("cancel fee needs an XCH input")
+        checked = [(inp, *_check_xch_input(master_sk, inp))
+                   for inp in xch_inputs]
+        total = sum(inp.amount for inp, _, _ in checked)
+        if total < fee:
+            raise OfferError(
+                f"XCH inputs cover {total}, need fee {fee}")
+        ordered = sorted(checked, key=lambda t: t[0].coin().coin_id())
+        for pos, (inp, reveal, xssk) in enumerate(ordered):
+            xcoin = inp.coin()
+            if pos == 0:
+                xconds = []
+                if total - fee > 0:
+                    xconds.append(
+                        _inner_create_coin(change_inner_ph, total - fee))
+                xconds.append(_reserve_fee_cond(fee))
+                xconditions = cs._list(xconds)
+            else:
+                xconditions = cs._list([])
+            spends.append(CoinSpend(
+                xcoin, reveal, _standard_solution(xconditions)))
+            signatures.append(cs.sign_coin_spend(
+                xssk,
+                (xcoin.parent_coin_info, xcoin.puzzle_hash, xcoin.amount),
+                xconditions, network_id))
+    elif xch_inputs:
+        raise OfferError("XCH inputs with no fee — refusing")
+    return serialize_bundle(spends, cs.aggregate_signatures(signatures))
