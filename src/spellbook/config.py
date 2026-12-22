@@ -178,6 +178,10 @@ def load_config(config_dir: str) -> dict:
     if isinstance(ttl, bool) or not isinstance(ttl, int) or not 120 <= ttl <= 3600:
         raise ValueError("chia.forge_offer_ttl_seconds must be an integer "
                          "from 120 to 3600")
+    fot = chia_cfg.get("forge_offer_transport", "sage")
+    if fot not in ("sage", "relay"):
+        raise ValueError("chia.forge_offer_transport must be 'sage' or "
+                         "'relay'")
     responders = chia_cfg.get("forge_responders", {})
     if not isinstance(responders, dict) or not all(
             isinstance(k, str) and isinstance(v, str)

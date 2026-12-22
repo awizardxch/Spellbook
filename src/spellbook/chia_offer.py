@@ -16,21 +16,28 @@ Pipeline (mirrors the reference wallet):
   settlement announcements, sign locally.  The result is a standard
   bech32m offer string (off-chain; nothing is broadcast).
 * **parse** — decode any offer string (ours or a third party's) into
-  requested payments and maker spends.  Any leg whose driver is not
-  native XCH (CAT / NFT / DID / unknown) fails closed with
+  requested payments and maker spends.  Requested legs may be native
+  XCH or a CAT (identified by the canonical CAT settlement puzzle);
+  offered legs are native XCH only.  Any other driver (NFT / DID /
+  unknown, a non-canonical CAT puzzle) fails closed with
   :exc:`OfferError` — such legs are never reinterpreted as XCH.
 * **take** — re-derive the expected announcements from the maker's coin
   infos and requested payments and require every one to be asserted by
   the maker spends; build the reciprocal taker spends; add settlement
   completion spends; aggregate and sign locally.  The caller broadcasts
-  the final bundle.
+  the final bundle.  Taking is **native XCH only**: an offer that
+  requests a CAT is refused here (completing a CAT settlement is not
+  implemented), so the daemon routes such takes to Sage.
 * **cancel** — build a spend of one of the offer's maker input coins
   back to the wallet.  Spending any single maker input on-chain
   invalidates the whole offer (secure cancellation).
 
-Scope: **native XCH only**.  ``make_offer`` / ``take_offer`` /
-``cancel_offer`` accept XCH inputs and XCH legs exclusively.  Parsing
-identifies non-XCH legs only to refuse them.
+Scope: **XCH inputs and offered legs are native XCH only**;
+``make_offer`` additionally accepts one or more **CAT requested legs**
+(the XCH → CAT shape a Forge swap needs), each identified by its
+64-hex asset id.  CAT *offered* legs stay refused: spending CAT coins
+needs ring spends, lineage proofs and TAIL handling, none of which
+this module implements.
 
 Reference compatibility (verified byte-for-byte against
 chia-blockchain 2.5.2):
@@ -81,10 +88,12 @@ class OfferError(Exception):
 # ---------------------------------------------------------------------------
 #
 # Compiled CLVM mods, byte-identical to chia-blockchain 2.5.2.  Only
-# OFFER_MOD is ever executed here.  The CAT / NFT / legacy entries exist
-# solely as the compression zdict (so offers minted by other wallets
-# still decompress); CAT/NFT/DID construction is NOT implemented and
-# any such leg fails closed at parse/build time.
+# OFFER_MOD is ever executed here.  The CAT mod is additionally used —
+# never executed, only curried — to build and recognise the canonical
+# CAT settlement puzzle for CAT *requested* legs.  The NFT / legacy
+# entries exist solely as the compression zdict (so offers minted by
+# other wallets still decompress); NFT/DID construction is NOT
+# implemented and any such leg fails closed at parse/build time.
 
 
 OFFER_MOD = bytes.fromhex(
@@ -368,6 +377,199 @@ OFFER_MOD_OLD = bytes.fromhex(
 
 OFFER_MOD_HASH = cs.sha256tree(cs.deser(OFFER_MOD))
 
+#: Tree hash of the CAT v2 mod (chia-blockchain 2.5.2 ``CAT_MOD_HASH``).
+CAT_MOD_HASH = cs.sha256tree(cs.deser(CAT_MOD))
+
+
+# ---------------------------------------------------------------------------
+# Generic curry (chia ``Program.curry``) — s-expr and tree-hash forms
+# ---------------------------------------------------------------------------
+
+
+def _curry_env(args: list):
+    """The environment s-expr for currying ``args`` (in order)."""
+    if not args:
+        raise OfferError("curry needs at least one argument")
+    if len(args) == 1:
+        return cs._list([b"\x04", cs.quote(args[0]), b"\x01"])
+    return cs._list([b"\x04", cs.quote(args[0]), _curry_env(args[1:])])
+
+
+def curry_puzzle(mod, *args):
+    """``(a (q . mod) env)`` — the canonical curry of ``mod`` with ``args``.
+
+    ``mod`` and each arg are s-exprs (bytes atoms or nested tuples, as
+    returned by ``cs.deser``).  Matches chia-blockchain's
+    ``Program.curry`` byte-for-byte (pinned against
+    ``chia_sign._standard_curry`` in the tests).
+    """
+    return cs._list([b"\x02", cs.quote(mod), _curry_env(list(args))])
+
+
+def _atom_tree_hash(atom: bytes) -> bytes:
+    return hashlib.sha256(b"\x01" + atom).digest()
+
+
+def _pair_tree_hash(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(b"\x02" + left + right).digest()
+
+
+_NIL_TREE_HASH = _atom_tree_hash(b"")
+
+
+def _list_tree_hash(item_hashes: list) -> bytes:
+    acc = _NIL_TREE_HASH
+    for h in reversed(item_hashes):
+        acc = _pair_tree_hash(h, acc)
+    return acc
+
+
+def _quote_tree_hash(arg_hash: bytes) -> bytes:
+    return _pair_tree_hash(_atom_tree_hash(b"\x01"), arg_hash)
+
+
+def _curry_env_tree_hash(arg_hashes: list) -> bytes:
+    if not arg_hashes:
+        raise OfferError("curry needs at least one argument")
+    if len(arg_hashes) == 1:
+        return _list_tree_hash(
+            [_atom_tree_hash(b"\x04"), _quote_tree_hash(arg_hashes[0]),
+             _atom_tree_hash(b"\x01")])
+    return _list_tree_hash(
+        [_atom_tree_hash(b"\x04"), _quote_tree_hash(arg_hashes[0]),
+         _curry_env_tree_hash(arg_hashes[1:])])
+
+
+def curried_puzzle_hash(mod_hash: bytes, arg_hashes: list) -> bytes:
+    """Tree hash of ``curry_puzzle(mod, *args)`` from the pieces' hashes.
+
+    ``arg_hashes`` are the tree hashes of the arg programs themselves
+    (for an atom arg, ``sha256(0x01 || atom)``).  Lets the daemon hash a
+    CAT puzzle over a wallet *inner puzzle hash* without holding the
+    inner puzzle program.
+    """
+    return _list_tree_hash(
+        [_atom_tree_hash(b"\x02"), _quote_tree_hash(mod_hash),
+         _curry_env_tree_hash(arg_hashes)])
+
+
+# ---------------------------------------------------------------------------
+# CAT settlement / payout puzzles
+# ---------------------------------------------------------------------------
+
+
+def cat_asset_id(asset: str) -> bytes:
+    """The 32-byte asset id for a CAT asset key (64-hex), or OfferError."""
+    if not isinstance(asset, str) or len(asset) != 64:
+        raise OfferError(f"bad CAT asset id {asset!r}")
+    try:
+        return bytes.fromhex(asset)
+    except ValueError as e:
+        raise OfferError(f"bad CAT asset id {asset!r}") from e
+
+
+def is_cat_asset(asset) -> bool:
+    try:
+        cat_asset_id(asset)
+    except OfferError:
+        return False
+    return True
+
+
+def asset_key(asset: str) -> str:
+    """Canonical offer-leg key: ``"native"`` or the lowercase CAT id."""
+    if asset == "native":
+        return "native"
+    return cat_asset_id(asset).hex()
+
+
+def cat_settlement_puzzle(asset: str):
+    """The CAT settlement puzzle s-expr for a requested CAT leg:
+    ``CAT_MOD`` curried with (CAT_MOD_HASH, asset id, OFFER_MOD) —
+    exactly chia-blockchain's ``construct_puzzle(cat_driver, OFFER_MOD)``.
+    """
+    return curry_puzzle(
+        cs.deser(CAT_MOD), CAT_MOD_HASH, cat_asset_id(asset),
+        cs.deser(OFFER_MOD))
+
+
+def cat_settlement_puzzle_hash(asset: str) -> bytes:
+    """Tree hash of :func:`cat_settlement_puzzle` (precalc form)."""
+    return curried_puzzle_hash(
+        CAT_MOD_HASH,
+        [_atom_tree_hash(CAT_MOD_HASH),
+         _atom_tree_hash(cat_asset_id(asset)), OFFER_MOD_HASH])
+
+
+def cat_puzzle_hash(asset: str, inner_puzzle_hash: bytes) -> bytes:
+    """Tree hash of the CAT outer puzzle over a wallet inner puzzle hash:
+    where a payment of this CAT to that inner puzzle actually lands."""
+    if len(inner_puzzle_hash) != 32:
+        raise OfferError("bad inner puzzle hash for CAT payout")
+    return curried_puzzle_hash(
+        CAT_MOD_HASH,
+        [_atom_tree_hash(CAT_MOD_HASH),
+         _atom_tree_hash(cat_asset_id(asset)), inner_puzzle_hash])
+
+
+def _unquote(node):
+    if not isinstance(node, tuple) or node[0] != b"\x01":
+        raise OfferError("expected a quoted curry argument")
+    return node[1]
+
+
+def _parse_curry(sexpr) -> tuple:
+    """``(mod, [args])`` for a canonical curry s-expr; OfferError otherwise."""
+    items = _sexpr_as_list(sexpr)
+    if len(items) != 3 or items[0] != b"\x02":
+        raise OfferError("not a curried puzzle")
+    mod = _unquote(items[1])
+    args = []
+    env = items[2]
+    while env != b"\x01":
+        eitems = _sexpr_as_list(env)
+        if len(eitems) != 3 or eitems[0] != b"\x04":
+            raise OfferError("bad curry environment")
+        args.append(_unquote(eitems[1]))
+        env = eitems[2]
+    if not args:
+        raise OfferError("curried puzzle with no arguments")
+    return mod, args
+
+
+def settlement_asset_for_puzzle(sexpr) -> str:
+    """The requested-asset key a dummy settlement reveal encodes.
+
+    ``"native"`` for the plain settlement mod; the CAT asset id for the
+    canonical CAT settlement puzzle.  Anything else — a non-canonical
+    CAT curry, an NFT/DID settlement puzzle, garbage — raises
+    OfferError: the leg's driver is not one this module can name, so
+    the offer is refused rather than reinterpreted.
+    """
+    if cs.sha256tree(sexpr) == OFFER_MOD_HASH:
+        return "native"
+    try:
+        mod, args = _parse_curry(sexpr)
+    except OfferError as e:
+        raise OfferError(
+            "offer requests an asset with an unsupported driver "
+            "(not native XCH or CAT settlement) — refusing") from e
+    if (
+        cs.ser(mod) != CAT_MOD
+        or len(args) != 3
+        or args[0] != CAT_MOD_HASH
+        or not isinstance(args[1], bytes)
+        or len(args[1]) != 32
+        or cs.ser(args[2]) != OFFER_MOD
+    ):
+        raise OfferError(
+            "offer requests an asset with an unsupported driver "
+            "(not the canonical CAT settlement puzzle) — refusing")
+    asset = args[1].hex()
+    if cs.sha256tree(sexpr) != cat_settlement_puzzle_hash(asset):
+        raise OfferError("CAT settlement puzzle hash mismatch — refusing")
+    return asset
+
 # Compression zdict, mirroring chia.wallet.util.puzzle_compression.ZDICT
 # (entries are concatenated for versions 1..6; our offers always use
 # version 6, the highest, matching the reference wallet).
@@ -438,6 +640,7 @@ _CREATE_COIN = 51
 _RESERVE_FEE = 52
 _CREATE_PUZZLE_ANNOUNCEMENT = 62
 _ASSERT_PUZZLE_ANNOUNCEMENT = 63
+_ASSERT_BEFORE_SECONDS_ABSOLUTE = 85
 
 _ZERO32 = bytes(32)
 
@@ -665,7 +868,7 @@ class Payment:
 class ParsedOffer:
     """A decoded offer: requested payments plus the maker's coin spends."""
 
-    requested: dict[str, list[Payment]]  # asset ("native") -> payments
+    requested: dict[str, list[Payment]]  # asset ("native"/CAT id) -> payments
     requested_groups: dict[str, list]  # asset -> raw notarized group sexprs
     nonce: bytes  # shared nonce (must be identical across dummy spends)
     spends: list[CoinSpend]  # maker spends (dummy spends excluded)
@@ -713,8 +916,9 @@ def parse_offer(offer_str: str) -> ParsedOffer:
     """Decode a bech32m offer string (compressed or, as a fallback, raw).
 
     Raises OfferError on any malformed input, on maker spends whose
-    solution is not the standard XCH shape, and on legs whose asset
-    driver is not native XCH (CAT/NFT/DID fail closed here).
+    solution is not the standard XCH shape, and on requested legs whose
+    asset driver is neither native XCH nor the canonical CAT
+    settlement puzzle (NFT/DID/non-canonical fail closed here).
     """
     try:
         _hrp, payload = cs.bech32m_decode(offer_str)
@@ -733,16 +937,11 @@ def parse_offer(offer_str: str) -> ParsedOffer:
     nonce: bytes | None = None
     for spend in spends:
         if spend.coin.parent_coin_info == _ZERO32:
-            # Dummy settlement spend encoding requested payments. Compare
-            # by tree hash: a reveal with a legal non-minimal length
-            # prefix is the same puzzle (parse_solutions_bundle already
-            # tied this reveal to the coin record's puzzle hash).
-            if cs.sha256tree(cs.deser(spend.puzzle_reveal)) != OFFER_MOD_HASH:
-                raise OfferError(
-                    "offer requests an asset with an unsupported driver "
-                    "(not native XCH settlement) — refusing"
-                )
-            asset = "native"
+            # Dummy settlement spend encoding requested payments. The
+            # reveal names the requested asset's driver: the plain
+            # settlement mod (native) or the canonical CAT settlement
+            # puzzle (a CAT id).  Anything else fails closed.
+            asset = settlement_asset_for_puzzle(cs.deser(spend.puzzle_reveal))
             if asset in requested:
                 raise OfferError("duplicate requested asset in offer")
             g_nonce, payments, groups = parse_requested_payments(spend.solution)
@@ -777,8 +976,8 @@ def summarize_offer(parsed: ParsedOffer) -> dict:
 
     Returns ``{"offered": [(asset, amount)], "requested": [(asset, amount)]}``
     where the maker offers ``offered`` and requests ``requested``.
-    Only native XCH legs are decoded; anything else already failed
-    closed in :func:`parse_offer`.
+    Offered legs are native XCH; requested legs are native XCH or CAT
+    ids; anything else already failed closed in :func:`parse_offer`.
     """
     offered: dict[str, int] = {}
     for spend in parsed.spends:
@@ -836,11 +1035,20 @@ def notarized_group(
 
 
 def announcement_for_asset(asset: str, nonce: bytes, payments: list[Payment]) -> tuple[bytes, bytes]:
-    """(settlement_ph, message) the maker/taker must assert for an asset."""
-    if asset != "native":
-        raise OfferError(f"unsupported offer asset {asset!r}: native XCH only")
+    """(settlement_ph, message) the maker/taker must assert for an asset.
+
+    ``asset`` is ``"native"`` (plain settlement mod) or a CAT asset id
+    (the canonical CAT settlement puzzle) — matching chia-blockchain's
+    ``Offer.calculate_announcements`` for both drivers.
+    """
+    if asset == "native":
+        settlement_ph = OFFER_MOD_HASH
+    elif is_cat_asset(asset):
+        settlement_ph = cat_settlement_puzzle_hash(asset)
+    else:
+        raise OfferError(f"unsupported offer asset {asset!r}")
     group = cs.deser(notarized_group(nonce, payments))
-    return OFFER_MOD_HASH, cs.sha256tree(group)
+    return settlement_ph, cs.sha256tree(group)
 
 
 def assert_puzzle_announcement_condition(ph: bytes, msg: bytes):
@@ -881,12 +1089,17 @@ class XchInput:
 class RequestedPayment:
     """One payment the maker wants to receive: (puzzle_hash, amount).
 
-    Native XCH only: ``asset`` must be ``"native"``.
+    ``asset`` is ``"native"`` or a CAT asset id (64-hex).  For a CAT
+    leg, ``puzzle_hash`` is the wallet's *inner* standard puzzle hash
+    and ``memos`` must carry ``[puzzle_hash]`` — the reference wallet's
+    CAT payment form (the CAT outer puzzle wraps the inner hash when
+    the settlement pays out; the memo is the wallet hint).
     """
 
-    asset: str  # "native"
+    asset: str  # "native" or a 64-hex CAT asset id
     puzzle_hash: bytes
     amount: int
+    memos: list[bytes] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -974,7 +1187,13 @@ def _lazy_to_sexpr(node):
 def _validate_legs(
     offered: list[tuple[str, int]], requested: list[RequestedPayment]
 ) -> dict[str, int]:
-    """Native-XCH-only leg validation; anything else fails closed."""
+    """Leg validation; anything outside the supported shape fails closed.
+
+    Offered legs are native XCH only (CAT offered needs CAT coin
+    spends — not implemented).  Requested legs may be native XCH or a
+    CAT asset id; a CAT payment must pay the wallet's inner puzzle hash
+    and carry it as its sole memo (the reference wallet's form).
+    """
     if not offered:
         raise OfferError("offer must offer something")
     if not requested:
@@ -992,16 +1211,31 @@ def _validate_legs(
         offered_map[asset] = amt
     seen_req: set[str] = set()
     for r in requested:
-        if r.asset != "native":
+        key = asset_key(r.asset) if (r.asset == "native" or is_cat_asset(r.asset)) else None
+        if key is None:
             raise OfferError(
-                f"unsupported requested asset {r.asset!r}: native XCH only — refusing"
+                f"unsupported requested asset {r.asset!r}: native XCH or a "
+                "CAT asset id only — refusing"
             )
         if len(r.puzzle_hash) != 32 or r.amount <= 0:
             raise OfferError("bad requested payment")
-        if r.asset in seen_req:
+        if key != "native" and list(r.memos) != [r.puzzle_hash]:
+            raise OfferError(
+                "a CAT requested payment must carry its inner puzzle hash "
+                "as its sole memo — refusing")
+        if key in seen_req:
             raise OfferError(f"duplicate requested asset {r.asset!r}")
-        seen_req.add(r.asset)
+        seen_req.add(key)
     return offered_map
+
+
+def _assert_before_seconds_absolute_cond(timestamp: int):
+    """ASSERT_BEFORE_SECONDS_ABSOLUTE condition s-expr (opcode 85):
+    the spend — and so the bundle carrying it — is consensus-invalid
+    at or after ``timestamp``.  This is the offer-expiry condition."""
+    return cs._list(
+        [cs.int_to_bytes(_ASSERT_BEFORE_SECONDS_ABSOLUTE),
+         cs.int_to_bytes(timestamp)])
 
 
 def _build_side(
@@ -1012,15 +1246,27 @@ def _build_side(
     xch_inputs: list[XchInput],
     change_ph: bytes | None,
     fee: int,
+    expires_at_second: int | None = None,
 ) -> dict:
     """Build one side of an offer (maker side or taker side).
 
     Returns a dict with: spends, signatures, settlement (asset ->
     [settlement Coins created]), groups (asset -> [notarized group
     sexprs]), nonce.
+
+    ``expires_at_second``: when set, EVERY spend of the side carries
+    ASSERT_BEFORE_SECONDS_ABSOLUTE for it, so the signed side cannot
+    be included on chain at or after that time (protocol-level offer
+    expiry, not a local bookkeeping TTL).
     """
     if fee < 0:
         raise OfferError("fee must be non-negative")
+    if expires_at_second is not None and (
+        isinstance(expires_at_second, bool)
+        or not isinstance(expires_at_second, int)
+        or expires_at_second <= 0
+    ):
+        raise OfferError("expires_at_second must be a positive unix timestamp")
     offered_map = _validate_legs(offered, requested)
 
     xch_checked = [(inp, *_check_xch_input(master_sk, inp)) for inp in xch_inputs]
@@ -1046,8 +1292,8 @@ def _build_side(
 
     requested_by_asset: dict[str, list[Payment]] = {}
     for r in requested:
-        requested_by_asset.setdefault(r.asset, []).append(
-            Payment(r.puzzle_hash, r.amount, [])
+        requested_by_asset.setdefault(asset_key(r.asset), []).append(
+            Payment(r.puzzle_hash, r.amount, list(r.memos))
         )
     announcements = [
         assert_puzzle_announcement_condition(
@@ -1082,6 +1328,10 @@ def _build_side(
     # --- XCH spends: origin coin creates all outputs, others consolidate.
     xch_sorted = sorted(xch_checked, key=lambda t: t[0].coin().coin_id())
     xch_change = xch_total - native_offered - fee
+    expiry_cond = (
+        _assert_before_seconds_absolute_cond(expires_at_second)
+        if expires_at_second is not None else None
+    )
     for pos, (inp, reveal, ssk) in enumerate(xch_sorted):
         coin = inp.coin()
         if pos == 0:
@@ -1099,11 +1349,15 @@ def _build_side(
             if first_spend:
                 conds.extend(announcements)
                 first_spend = False
+            if expiry_cond is not None:
+                conds.append(expiry_cond)
             conditions = cs._list(conds)
         else:
             # Consolidate: no outputs; value flows into the origin coin's
-            # outputs (standard Chia wallet behavior).
-            conditions = cs._list([])
+            # outputs (standard Chia wallet behavior).  The expiry
+            # condition rides on every spend, so no maker coin of an
+            # expired offer can be spent by the offer bundle at all.
+            conditions = cs._list([expiry_cond] if expiry_cond is not None else [])
         spend, sig = _sign_standard(reveal, ssk, coin, conditions)
         spends.append(spend)
         signatures.append(sig)
@@ -1126,22 +1380,31 @@ def make_offer(
     change_ph: bytes | None,
     fee: int = 0,
     offer_prefix: str = "offer",
+    expires_at_second: int | None = None,
 ) -> BuiltOffer:
-    """Build and locally sign a native XCH offer (nothing is broadcast).
+    """Build and locally sign an offer (nothing is broadcast).
 
     ``offered``: [(asset, amount)] the maker gives — ``"native"`` only.
-    ``requested``: payments the maker wants to receive (XCH only).
-    ``change_ph``: XCH change puzzle hash (required).  ``fee`` is paid
-    from XCH inputs.
+    ``requested``: payments the maker wants to receive — native XCH or
+    CAT legs (see :class:`RequestedPayment`).  ``change_ph``: XCH change
+    puzzle hash (required).  ``fee`` is paid from XCH inputs.
+    ``expires_at_second`` puts the expiry condition on every maker
+    spend (see :func:`_build_side`).
     """
     side = _build_side(
         master_sk, network_id, offered, requested,
         xch_inputs, change_ph, fee,
+        expires_at_second=expires_at_second,
     )
-    # Dummy settlement spends (reference: Offer.to_spend_bundle).
+    # Dummy settlement spends (reference: Offer.to_spend_bundle).  A
+    # CAT requested leg's dummy spend carries the canonical CAT
+    # settlement puzzle as its reveal; a native leg's carries OFFER_MOD.
     dummy_spends: list[CoinSpend] = []
     for asset, group_list in side["groups"].items():
-        puzzle = OFFER_MOD
+        if asset == "native":
+            puzzle = OFFER_MOD
+        else:
+            puzzle = cs.ser(cat_settlement_puzzle(asset))
         solution = cs.ser(cs._list(group_list))
         coin = Coin(_ZERO32, cs.sha256tree(cs.deser(puzzle)), 0)
         dummy_spends.append(CoinSpend(coin, puzzle, solution))
@@ -1166,7 +1429,7 @@ def make_offer(
         bundle_bytes=bundle_bytes,
         maker_coins=maker_coins,
         offered=sorted(offered),
-        requested=sorted((r.asset, r.amount) for r in requested),
+        requested=sorted((asset_key(r.asset), r.amount) for r in requested),
         nonce=side["nonce"],
     )
 
@@ -1265,6 +1528,13 @@ def take_offer(
     Nothing is broadcast here.
     """
     # --- 1. verify the maker's side ---
+    # Taking is native-only: completing a CAT settlement (spending the
+    # CAT settlement coin so the CAT leg pays out) is not implemented,
+    # so an offer requesting a CAT is refused here, never half-built.
+    if any(asset != "native" for asset in offer.requested):
+        raise OfferError(
+            "offer requests a non-native asset — taking CAT-requested "
+            "offers is not supported on the native path; refusing")
     maker_settlement = _settlement_coins(offer.spends)
     maker_offered = {a: sum(c.amount for c in cs_) for a, cs_ in maker_settlement.items()}
     if not maker_offered:
@@ -1279,13 +1549,10 @@ def take_offer(
         asset: [Payment(p.puzzle_hash, p.amount, p.memos) for p in payments]
         for asset, payments in offer.requested.items()
     }
-    expected_ann = {
-        hashlib.sha256(
-            OFFER_MOD_HASH
-            + cs.sha256tree(cs.deser(notarized_group(offer.nonce, payments)))
-        ).digest()
-        for asset, payments in requested.items()
-    }
+    expected_ann = set()
+    for asset, payments in requested.items():
+        settle_ph, ann_msg = announcement_for_asset(asset, offer.nonce, payments)
+        expected_ann.add(hashlib.sha256(settle_ph + ann_msg).digest())
     asserted = assert_announcements_of_spends(offer.spends)
     if not expected_ann <= asserted:
         raise OfferError(

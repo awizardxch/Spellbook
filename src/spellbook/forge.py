@@ -11,12 +11,14 @@ What this module will and will not do, because it sits next to custody:
 - **The router URL comes from the daemon's configuration**, never from a request:
   ``chia.forge_responders`` per network, defaulting to the Forge's own routers.
   ``markets`` answers with the network it serves, and the caller checks it.
-- **It never signs.** Sage builds and signs the offer (the existing ``offer_make``
-  path); this module only moves the finished ``offer1…`` string. An offer cannot release
-  a coin unless its requested payment is made, so nothing the router sends back can
-  widen what the human approved. (An earlier design had the daemon sign the unsigned
-  ``coin_spends`` the router's ``build`` returns, after matching them to the quote's
-  ``intent`` — both come from the router, so the match proves nothing.)
+- **It never signs.** The wallet builds and signs the offer — Sage (the existing
+  ``offer_make`` path) or, on the relay transport, the daemon locally via
+  ``chia_offer`` from relay coin state; this module only moves the finished
+  ``offer1…`` string. An offer cannot release a coin unless its requested payment
+  is made, so nothing the router sends back can widen what the human approved.
+  (An earlier design had the daemon sign the unsigned ``coin_spends`` the
+  router's ``build`` returns, after matching them to the quote's ``intent`` —
+  both come from the router, so the match proves nothing.)
 - **Reads may be retried; a settle never is.** A quote, the market list and a status
   poll are read-only and retried on a dropped connection or a gateway error. The settle
   POST is sent once: an answer the router could not finish (503 ``FORGE_PUSH_PENDING``,
@@ -26,9 +28,12 @@ What this module will and will not do, because it sits next to custody:
 """
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
+import inspect
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -90,19 +95,67 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
-def _send(method: str, url: str, body: dict | None, timeout: int) -> tuple[int, dict | None]:
+def _send_curl(method: str, url: str, data: bytes | None,
+               headers: dict, timeout: int) -> tuple[int, bytes]:
+    """curl transport for when urllib's read truncates. No redirect following."""
+    cmd = ["curl", "-sS", "-m", str(timeout), "-X", method,
+           "-w", "\n%{http_code}"]
+    for k, v in headers.items():
+        if k.lower() != "accept-encoding":
+            cmd += ["-H", f"{k}: {v}"]
+    cmd += ["-H", "Accept-Encoding: identity"]
+    if data is not None:
+        cmd += ["--data-binary", "@-"]
+    cmd.append(url)
+    out = subprocess.run(cmd, input=data, capture_output=True,
+                         timeout=timeout + 10)
+    if out.returncode != 0:
+        raise ConnectionError(
+            f"curl transport failed: {out.stderr.decode(errors='replace')[:200]}")
+    raw, _, code = out.stdout.rpartition(b"\n")
+    return int(code), raw
+
+
+def _send_curl_json(url: str, body: dict, timeout: int) -> tuple[int, dict | None]:
+    data = json.dumps(body).encode()
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json",
+               "Content-Type": "application/json"}
+    status, raw = _send_curl("POST", url, data, headers, timeout)
+    try:
+        payload = json.loads(raw.decode() or "null")
+    except (ValueError, UnicodeDecodeError):
+        payload = None
+    return status, payload if isinstance(payload, dict) else None
+
+
+def _send(method: str, url: str, body: dict | None, timeout: int,
+          curl_fallback: bool = True) -> tuple[int, dict | None]:
     """One request. Returns (status, parsed JSON object or None) for ANY HTTP answer,
     a 30x included (never followed); raises the transport error when no answer came."""
     data = json.dumps(body).encode() if body is not None else None
-    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json",
+               "Accept-Encoding": "gzip"}
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with _OPENER.open(req, timeout=timeout) as r:
             status, raw = r.status, r.read()
+            encoding = r.headers.get("Content-Encoding", "")
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read()
+        encoding = e.headers.get("Content-Encoding", "") if e.headers else ""
+    except http.client.IncompleteRead:
+        if not curl_fallback:
+            raise
+        # The egress proxy truncates large urllib reads mid-body (markets and
+        # quote both exceed it); curl over the same proxy delivers whole.
+        # Reads only (curl_fallback): a live settle never re-sends — a
+        # truncated settle answer is ambiguous and must be watched (R6/R9).
+        status, raw = _send_curl(method, url, data, headers, timeout)
+        encoding = ""
+    if "gzip" in encoding.lower():
+        raw = gzip.decompress(raw)
     try:
         payload = json.loads(raw.decode() or "null")
     except (ValueError, UnicodeDecodeError):
@@ -310,7 +363,16 @@ def settle(base: str, body: dict, dry_run: bool, timeout: int = 120, send=None) 
     url = f"{base}/api/v1/agent/swap"
     sent = dict(body, dry_run=bool(dry_run))
     try:
-        status, payload = (send or _send)("POST", url, sent, timeout)
+        if send is not None:
+            status, payload = send("POST", url, sent, timeout)
+        elif "curl_fallback" in inspect.signature(_send).parameters:
+            # One attempt, over curl: urllib through the egress proxy
+            # disconnects mid-answer ~1 in 5 (2026-12-21 live settle got
+            # no answer; curl 5/5 clean). Still exactly one POST — a
+            # curl failure is ambiguous for a live settle, never retried.
+            status, payload = _send_curl_json(url, sent, timeout)
+        else:  # a substituted transport (tests) with the plain signature
+            status, payload = _send("POST", url, sent, timeout)
     except Exception as e:  # noqa: BLE001 — a live POST that got no answer is ambiguous
         if dry_run:
             raise ForgeError(f"Forge rehearsal got no answer: {e}") from e
