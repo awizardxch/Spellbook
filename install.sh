@@ -1053,6 +1053,77 @@ if command -v visudo >/dev/null 2>&1; then
 fi
 log "install record written (version ${NEW_VERSION}; self-serve upgrade ready)"
 
+# --- the agent's copy of the commands ---
+# ${PREFIX} is 0700 (it holds the keys), so the agent cannot run anything in
+# the daemon's venv. It gets the same installed files in a root-owned folder
+# instead of a hole in the prefix. The daemon's user reads them out, so a link
+# planted in its venv cannot make root copy a file it could not read itself.
+log "installing the agent's spellbook commands ..."
+CLIENT_DIR="${ROOT_LIB}/client"
+CLIENT_INFO="$(runuser -u "${SPELLBOOK_USER}" -- "${VENV}/bin/python" -c \
+  'import os, sys, sysconfig; print(os.path.realpath(sys.executable)); print(sysconfig.get_path("purelib")); print(sysconfig.get_path("platlib"))')" \
+  || fail "could not read the daemon's Python layout"
+CLIENT_PY="$(printf '%s\n' "$CLIENT_INFO" | sed -n 1p)"
+CLIENT_LIBS="$(printf '%s\n' "$CLIENT_INFO" | sed 1d | sort -u)"
+case "$CLIENT_PY" in
+  *[[:space:]]*|"") fail "unusable Python path for the agent's commands: '${CLIENT_PY}'" ;;
+  /*) ;;
+  *) fail "unusable Python path for the agent's commands: '${CLIENT_PY}'" ;;
+esac
+[ "$(stat -c %u "$CLIENT_PY")" = 0 ] \
+  || fail "${CLIENT_PY} is not owned by root — refusing to point the agent's commands at it"
+rm -rf "${CLIENT_DIR}.new"
+mkdir -p "${CLIENT_DIR}.new/bin" "${CLIENT_DIR}.new/lib"
+while IFS= read -r lib; do
+  runuser -u "${SPELLBOOK_USER}" -- tar -cf - -C "$lib" . \
+    | tar -xf - --no-same-owner -C "${CLIENT_DIR}.new/lib"
+done <<EOF
+${CLIENT_LIBS}
+EOF
+for entry in spellbook:cli spellbook-ceremony:ceremony spellbook-mcp:mcp_server; do
+  # -I: neither the caller's folder nor PYTHONPATH can replace the code.
+  cat > "${CLIENT_DIR}.new/bin/${entry%%:*}" <<EOF
+#!${CLIENT_PY} -I
+import sys
+sys.path.insert(0, "${CLIENT_DIR}/lib")
+from spellbook.${entry##*:} import main
+sys.exit(main())
+EOF
+done
+chown -R root:root "${CLIENT_DIR}.new"
+chmod -R u=rwX,go=rX "${CLIENT_DIR}.new"
+chmod 0755 "${CLIENT_DIR}.new/bin/"*
+rm -rf "${CLIENT_DIR}.old"
+[ ! -e "$CLIENT_DIR" ] || mv "$CLIENT_DIR" "${CLIENT_DIR}.old"
+mv "${CLIENT_DIR}.new" "$CLIENT_DIR"
+rm -rf "${CLIENT_DIR}.old"
+for name in spellbook spellbook-ceremony spellbook-mcp; do
+  link="/usr/local/bin/${name}"
+  if [ "$(readlink "$link" 2>/dev/null || true)" = "${CLIENT_DIR}/bin/${name}" ]; then
+    continue
+  elif [ -e "$link" ] || [ -L "$link" ]; then
+    warn "${link} already exists and was left alone; this release's copy is ${CLIENT_DIR}/bin/${name}"
+  else
+    ln -s "${CLIENT_DIR}/bin/${name}" "$link"
+  fi
+done
+
+# As the agent's user: proves the command, socket, group, token file and
+# peer-UID wiring work end to end for the principal that will use them. A
+# failure is reported, never fatal here: the backup steps must still be shown.
+AGENT_CHECK_OK=1
+agent_check() {
+  if [ "$UPGRADE" = "1" ] && [ ! -e "$AGENT_TOKEN_FILE" ]; then
+    echo "  not checked: this install predates ${AGENT_TOKEN_FILE}. The agent keeps"
+    echo "  using the request token it has; run 'spellbook doctor' as the agent."
+    return 0
+  fi
+  runuser -u "${AGENT_USER}" -- env "SPELLBOOK_SOCKET=${SOCK_PATH}" \
+    "${CLIENT_DIR}/bin/spellbook" --token-file "${AGENT_TOKEN_FILE}" addresses \
+    || { AGENT_CHECK_OK=0
+         warn "the agent user (${AGENT_USER}) could not reach the wallet with ${CLIENT_DIR}/bin/spellbook (see the error above)."; }
+}
+
 log "installing the systemd unit ..."
 # The daemon makes its own HTTPS RPC calls (EVM/Solana); on hosts whose
 # egress goes through a proxy it must inherit the proxy or its RPC calls
@@ -1147,6 +1218,8 @@ UPGRADE COMPLETE.
 If doctor reports a problem the upgrade did not fix, the human re-runs
 install.sh --upgrade (or, for downgrades, runs install.sh directly as root).
 EOF
+echo "Addresses, read as the agent's user (they must not have changed):"
+agent_check
 # Installs made before review S-05 saved the whole backup — both word sets,
 # raw private keys and the request token — to paper-backup.txt. Never read
 # or delete it here; tell the human it exists.
@@ -1175,10 +1248,7 @@ HUMAN APPROVAL (approve token — NEVER shown, NEVER in the agent's env):
 
 DERIVED ADDRESSES (labels: default):
 EOF
-# As the agent's user: proves the socket, group, token file, and peer-UID
-# wiring all work end to end for the exact principal that will use it.
-runuser -u "${AGENT_USER}" -- env "SPELLBOOK_SOCKET=${SOCK_PATH}" \
-  "${VENV}/bin/spellbook" --token-file "${AGENT_TOKEN_FILE}" addresses
+agent_check
 
 echo
 BACKUP_CONFIRMED=0
@@ -1218,7 +1288,7 @@ SEAL THE SEED (required before the install is called done — survives
 machine wipes, docs/SEALED_SEED.md): a password-locked copy of the seed the
 human can unlock after a wipe. The human types the password on the hosted
 seal page, in their own browser; the link (public key only) comes from:
-    ${VENV}/bin/spellbook-ceremony url seal
+    ${CLIENT_DIR}/bin/spellbook-ceremony url seal
 and the daemon user opens the envelope the page prints:
     sudo -u ${SPELLBOOK_USER} ${VENV}/bin/spellbook-ceremony apply - < <envelope file>
 The page asks for the SEAL CODE printed with the paper backup.
@@ -1274,7 +1344,7 @@ HUMAN'S (deliver out-of-band NOW, then never touch again):
      Until then the daemon is BACKUP PENDING: reads work, and every
      fund-moving route refuses (S-16). spellbook status shows the state.
   3. Then seal the seed (required): give your human the hosted seal link
-       ${VENV}/bin/spellbook-ceremony url seal
+       ${CLIENT_DIR}/bin/spellbook-ceremony url seal
      (public key only; or the spellbook_seed_viewer tool). They set the
      password in their own browser after checking the Spellbook daemon key
      fingerprint against the one this installer logged, and entering the
@@ -1292,6 +1362,10 @@ From here you self-serve: spellbook upgrade --check / spellbook upgrade
 ================================================================
 EOF
 fi
+if [ "$AGENT_CHECK_OK" != 1 ]; then
+  warn "THE AGENT CANNOT USE THE WALLET YET: its check failed (see above). The"
+  warn "daemon is installed and running, and the keys are untouched."
+fi
 # Forced backup (S-16): an interactive install is not finished until the
 # human has proven the paper backup. Everything is installed and the
 # daemon runs BACKUP PENDING (reads only); the exit status says so.
@@ -1301,3 +1375,5 @@ if [ "$UPGRADE" != "1" ] && [ -t 0 ] && [ -t 1 ] && [ "${BACKUP_CONFIRMED:-0}" !
   warn "Finish it, as the human, from a terminal:  sudo ${VENV}/bin/spellbook export --prefix ${PREFIX}"
   exit 3
 fi
+# An upgrade that got this far replaced the daemon: it warns, it did not fail.
+if [ "$UPGRADE" != "1" ] && [ "$AGENT_CHECK_OK" != 1 ]; then exit 4; fi
