@@ -105,7 +105,7 @@ async with MCPServerStdio(params={
 ```
 
 If `spellbook-mcp` isn't on the client's `PATH`, use its full path, for
-example `/opt/spellbook/venv/bin/spellbook-mcp`.
+example `/usr/local/bin/spellbook-mcp`.
 
 ## Function calling without MCP
 

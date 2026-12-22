@@ -24,6 +24,13 @@ sudo sh -c 'cd /opt/spellbook && sha256sum seed.key std_seed.key request.token a
 
 Also note the addresses the installer printed.
 
+Releases up to 0.3.5 end this step with `Permission denied` on
+`/opt/spellbook/venv/bin/spellbook`. The install itself is complete. On a
+second machine, install `NEW` the same way (`--from-dir NEW`):
+
+- [ ] It prints the agent's addresses, then the paper backup steps.
+- [ ] As the agent, `spellbook doctor` runs and `ls /opt/spellbook` is refused.
+
 ## 2. An upgrade that must be refused
 
 Put a misspelled setting in `policy.json`, then upgrade:
