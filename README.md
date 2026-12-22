@@ -60,7 +60,7 @@ a value that arrived inside a release:
 Import the key and hand the installer the fingerprint you verified:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/awizardxch/Spellbook/main/docs/release-key.asc | gpg --import
+curl -fsSL https://raw.githubusercontent.com/awizardxch/Spellbook/main/docs/release-key.asc | sudo gpg --import
 sudo SPELLBOOK_RELEASE_KEY_FPR=7DEA43CA62DF3F8FB041C1551FCF79089E54DC35 \
   bash install.sh 0.3.6 --agent-user <agent-os-user> --human-user <your-login>
 ```
