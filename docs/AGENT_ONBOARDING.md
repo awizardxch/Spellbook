@@ -25,12 +25,13 @@ through the CLI below. See [AGENT_INTEGRATIONS.md](AGENT_INTEGRATIONS.md).
 **Agents install this themselves** on their own machines — that is the
 primary path. Full runbook: `docs/AGENT_SELF_INSTALL.md`. The short
 version: you need root on the box, the release fingerprint from the pinned
-town thread (independent channel — never from a release page), and one
-command:
+town thread (independent channel — never from a release page), and two
+commands, the first of which imports the release key into root's keyring:
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/awizardxch/Spellbook/main/docs/release-key.asc | sudo gpg --import
 sudo SPELLBOOK_RELEASE_KEY_FPR=<fingerprint-from-town-thread> \
-  bash install.sh 0.1.0 --as-agent \
+  bash install.sh 0.3.6 --as-agent \
   --agent-user <your-os-user> --human-user <human-os-user>
 ```
 

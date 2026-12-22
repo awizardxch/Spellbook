@@ -50,12 +50,13 @@ the fingerprint next to their own key fails this check every time.
 
 ## Importing it (fresh installs)
 
-Before running `install.sh` for the first time:
+Before running `install.sh` for the first time (`sudo`, because the
+installer runs as root and looks in root's keyring):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/awizardxch/Spellbook/main/docs/release-key.asc \
-  | gpg --import
-gpg --list-keys --with-colons "spellbook@awizard.dev"   # compare the fpr: line
+  | sudo gpg --import
+sudo gpg --list-keys --with-colons "spellbook@awizard.dev"   # compare the fpr: line
 ```
 
 Then pass the fingerprint you verified (not one copied from the key file):

@@ -25,11 +25,13 @@ that arrived inside a release page or tarball.
 check its SHA-256 against the value in the town thread or the GitHub
 release page. Never `curl | bash`.
 
-**3. Run the install as yourself, the agent:**
+**3. Import the release key, then run the install as yourself, the agent.**
+Both use `sudo`: the installer runs as root and looks in root's keyring.
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/awizardxch/Spellbook/main/docs/release-key.asc | sudo gpg --import
 sudo SPELLBOOK_RELEASE_KEY_FPR=<fingerprint> \
-  bash install.sh 0.1.0 --as-agent \
+  bash install.sh 0.3.6 --as-agent \
   --agent-user <your-os-user> --human-user <human-os-user>
 ```
 
@@ -102,8 +104,8 @@ Security section.
 ### Verify the key yourself
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/awizardxch/Spellbook/main/docs/release-key.asc | gpg --import
-gpg --list-keys --with-colons "spellbook@awizard.dev" | awk -F: '$1=="fpr"{print $10}'
+curl -fsSL https://raw.githubusercontent.com/awizardxch/Spellbook/main/docs/release-key.asc | sudo gpg --import
+sudo gpg --list-keys --with-colons "spellbook@awizard.dev" | awk -F: '$1=="fpr"{print $10}'
 # the output must equal the fingerprint from the channels above.
 # If it doesn't, stop — the key is not Speechless's, no matter what any doc claims.
 ```
