@@ -1802,6 +1802,16 @@ verify, install locally — per muse, per D1.
   never cached (#47); approve client waits out the execution window (#49).
   Release tags are bare `X.Y.Z` (what `spellbook-upgrade` accepts).
 
+- 2026-12-21 — v0.3.4 prepared (not yet released). Security review
+  2026-12-21 (PRs 121-127): unclear broadcasts count as spent; approval cards
+  show every field; caps hold at approval; `policy.json` validated at start
+  and by the installer before an upgrade replaces the daemon; EVM fee limits;
+  0x Settler checked on chain; Forge swaps held to the approved quote; typed
+  data bound to one chain and contract; seal envelopes need the paper
+  backup's SEAL CODE; Arbitrum chains (PR 119). 0.3.3 was tagged but not
+  published, so a 0.3.2 machine takes this once by hand. Steps:
+  docs/AGENT_LIFECYCLE.md "0.3.4"; test plan: docs/RELEASE_TEST.md.
+
 - 2026-10-18 — release v0.3.3. Security review 2026-10-15 rounds 1–3 (PRs
   111, 113, 114): Sage leaf pin, identity seed refused as KDF root, release
   acceptance on canonical main past a 24 h window, the daemon user owns the

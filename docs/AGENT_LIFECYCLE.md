@@ -123,19 +123,61 @@ the agent verifies the release key itself before installing.
 
 ## Upgrade notes
 
-### Next release: seal code, backup commands refuse the agent
+### 0.3.4: security fixes, spending limits, seal code
 
-- **Sealing needs the SEAL CODE.** It is printed with the paper backup.
-  Backups made before this have none: the human runs `sudo spellbook
-  export` again to see it and writes it on the same paper. Existing seals
-  still unlock as before.
+Fixes from the 2026-12-21 security review. 0.3.3 was tagged but never
+published, so most machines come from 0.3.2: do the 0.3.3 steps below too.
+
+**Coming from 0.3.2, the human runs this upgrade once, as root:**
+`bash install.sh --upgrade 0.3.4` from the verified release. The 0.3.2
+self-upgrade command cannot take it. After that, self-upgrade works again.
+
+**Before upgrading: check `policy.json`.** The new version refuses settings
+it does not understand, because a misspelled cap is a cap you do not have.
+The installer checks first, and stops with the reason and the old version
+still running.
+
+**What changes for payments**
+
+- **Caps are checked again when you approve.** A request that no longer fits
+  is refused, stays queued, and says why.
+- **Auto-approve needs a daily cap.** Without `daily_velocity_cap` for the
+  same asset, small payments wait for approval.
+- **`destination_allowlist` covers every amount**, including auto-approved
+  ones.
+- **EVM network fees have a limit and count toward the native daily cap.**
+  Per request: 0.1 ETH on Ethereum, 0.01 ETH on Base, Arbitrum and Robinhood
+  Chain. Change them with `evm.chains.<chain>.max_gas_price_wei` and
+  `max_network_fee_wei`.
+- **A payment that may have been sent counts as spent**, even if the answer
+  was lost.
+- **0x swaps check the contract against 0x's own registry.** Forge swaps
+  cannot sign more than 2% under the quote you approved.
+
+**What changes for approvals**
+
+- Every approval card shows all fields, including who receives it.
+- Typed-data signatures must name their chain and contract, and the card
+  warns about token permits. Apps that leave either out are refused.
+
+**What changes for backups**
+
+- **Sealing needs the SEAL CODE**, printed with the paper backup. Older
+  backups have none: the human runs `sudo spellbook export` again and writes
+  it on the same paper. Existing seals still unlock.
 - **`export --reveal-key` and `backup-confirm` refuse the agent's login**
   unless `--agent-has-root` is given.
 - **As root, the sealed file is not written to a directory the agent
   controls.** See "Where to keep it" in [SEALED_SEED.md](SEALED_SEED.md).
 
-After upgrading, the human removes the agent's general `sudo`
-([AGENT_ONBOARDING.md §6](AGENT_ONBOARDING.md), "Take root away").
+**After upgrading**
+
+1. Run `spellbook doctor` and `spellbook version`.
+2. The human runs `sudo spellbook export` and writes down the SEAL CODE.
+3. The human removes the agent's general `sudo`
+   ([AGENT_ONBOARDING.md §6](AGENT_ONBOARDING.md), "Take root away"). An
+   agent that had `sudo` may already have read the words; only a new wallet
+   undoes that.
 
 ### 0.3.3: release acceptance hardened, seed custody, Forge swaps
 

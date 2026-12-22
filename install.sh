@@ -679,6 +679,32 @@ else
 fi
 chown -R "${SPELLBOOK_USER}:${SPELLBOOK_USER}" "$STAGE"
 
+# Upgrade preflight: the new daemon refuses to start on settings it does not
+# understand. Find that out with the new code while the old daemon is still
+# installed and running, not after it has been replaced.
+if [ "$UPGRADE" = "1" ]; then
+  log "checking the existing settings against the new version ..."
+  PREFLIGHT="$(runuser -u "${SPELLBOOK_USER}" -- env "PYTHONPATH=${STAGE}/src" \
+    PYTHONDONTWRITEBYTECODE=1 "${VENV}/bin/python" - "$PREFIX" 2>&1 <<'EOF'
+import sys
+from spellbook.config import load_config, load_policy
+try:
+    load_config(sys.argv[1])
+    p = load_policy(sys.argv[1])
+except ImportError as e:   # a broken install is what an upgrade repairs
+    print(f"settings not checked before the upgrade ({e})")
+    sys.exit()
+except Exception as e:
+    sys.exit(f"{type(e).__name__}: {e}")
+for chain, asset in sorted(set(p.auto_approve_below) - set(p.daily_velocity_cap)):
+    print(f"auto_approve_below for {chain}:{asset} has no daily_velocity_cap: "
+          "small payments will wait for your approval until it does.")
+EOF
+)" || fail "the new version would not start with the settings in ${PREFIX}: ${PREFLIGHT}
+The installed daemon was not replaced and keeps running. Correct the file and run the upgrade again."
+  if [ -n "$PREFLIGHT" ]; then warn "$PREFLIGHT"; fi
+fi
+
 log "installing the spellbook package ..."
 # Upgrade mode: force-reinstall over the existing package so changed files
 # are actually replaced (a plain `pip install` would see "already satisfied"

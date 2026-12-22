@@ -109,6 +109,8 @@ The installer then re-verifies the tarball's SHA-256 and signature.
 
 ### Per release (the release maker and the owner)
 
+Before step 1, run [RELEASE_TEST.md](RELEASE_TEST.md) on a spare machine.
+
 1. Sign the tag: `git tag -s -u <fpr> X.Y.Z -m 'Spellbook X.Y.Z'` on a
    commit that is on `main`; `git push origin X.Y.Z`.
 2. `bash scripts/cut-release.sh X.Y.Z` (it refuses an unsigned tag).
