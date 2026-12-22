@@ -4,8 +4,9 @@ Run this on a spare Linux machine (Ubuntu, x86_64, systemd) that you can
 throw away. Never on a machine with a wallet you use. It needs `sudo` and
 two ordinary users (one plays the agent). Use testnet only.
 
-`OLD` is a checkout of the release most machines run (0.3.2). `NEW` is a
-checkout of the commit you intend to tag.
+`OLD` is a checkout of an earlier release. `NEW` is a checkout of the commit
+you intend to tag. Run the whole test once for each release still in use:
+0.3.2 and 0.3.4 today. The commands below show 0.3.2.
 
 ## 1. Install the old release
 
@@ -70,12 +71,14 @@ sudo bash NEW/install.sh --from-dir NEW --upgrade
 
 ## 6. After publishing
 
-The signed path can only be tested once the release exists. Within the 24 h
-delay window, on a second spare machine still on the old release:
+The signed path can only be tested once the release exists. Do it right away,
+on a second spare machine still on the old release. The 24 h delay window and
+`releases/YANKED` hold back only the self-upgrade command: anyone who runs
+`install.sh` directly gets the release at once.
 
 - [ ] `sudo bash install.sh --upgrade X.Y.Z` with the published installer
       completes.
 - [ ] `sudo spellbook-upgrade X.Y.Z` then answers `NOT YET`, not `REFUSED`.
 
-If anything fails, add `X.Y.Z <reason>` to `releases/YANKED` on `main` before
-the window ends.
+If anything fails, take down the GitHub release and add `X.Y.Z <reason>` to
+`releases/YANKED` on `main` before the window ends.

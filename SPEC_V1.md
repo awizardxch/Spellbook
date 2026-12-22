@@ -1802,7 +1802,16 @@ verify, install locally — per muse, per D1.
   never cached (#47); approve client waits out the execution window (#49).
   Release tags are bare `X.Y.Z` (what `spellbook-upgrade` accepts).
 
-- 2026-12-21 — v0.3.4 prepared (not yet released). Security review
+- 2026-12-21 — v0.3.5 prepared (not yet released). Fixes to 0.3.4 (PR 132):
+  a relay on the wrong network is refused again; coinset.org reads are opt-in
+  (`chia.coinset_fallback`); a relay-transport swap is completed only with
+  the exact payout in the block that spent the offer's coins; malformed
+  requests are refused on Python 3.10/3.11 too; the installer's settings
+  check no longer blocks repairing a broken install. Dashboard (PRs 131, 133,
+  134): CAT balances, names and prices from the Forge lists. Steps:
+  docs/AGENT_LIFECYCLE.md "0.3.5".
+
+- 2026-12-21 — v0.3.4 released, from 53d54be. Security review
   2026-12-21 (PRs 121-127): unclear broadcasts count as spent; approval cards
   show every field; caps hold at approval; `policy.json` validated at start
   and by the installer before an upgrade replaces the daemon; EVM fee limits;
