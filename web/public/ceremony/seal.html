@@ -8,8 +8,8 @@
 <title>Spellbook seal password</title>
 <link rel="stylesheet" href="/ceremony/ceremony.css" integrity="sha384-WNsHLN+O2nzkXkIM+JeDphAgFyPztWrawwG4fo4LCk/Kbsr/RoXCyoiMfi07VhsM" crossorigin="anonymous">
 <script src="/ceremony/bip39.js" integrity="sha384-0qxqvj/gC7RUgEuIChe4epjlWjKcZDvN1e0VOxRZuCGf5WyjqO5sBcBSqVoItwih" crossorigin="anonymous" defer></script>
-<script src="/ceremony/common.js" integrity="sha384-IrrVPr8wTyyGxSBBT6VOjYqGvb3a2VURC0VSpjjCwJM7m9XpRj/upkyYNBmA+G00" crossorigin="anonymous" defer></script>
-<script src="/ceremony/seal.js" integrity="sha384-cUeKJBJ1TP1SnHx/rWWD+DLpKYiLNUcAebY0VyhNxrcEN6lbv5GAFX1qjahTKMqT" crossorigin="anonymous" defer></script>
+<script src="/ceremony/common.js" integrity="sha384-DndOUmy/KAXBfyUbY+s0ngOH+LRocwGNJosKmYmONzLoN9rFZjCOg28MWiYz6PhP" crossorigin="anonymous" defer></script>
+<script src="/ceremony/seal.js" integrity="sha384-LgDY8BCSScpBznM0TxecUYEAfy2/5ABlK0V4i/dbS6gu1sRmWwe6Q2ig/EpJnFrW" crossorigin="anonymous" defer></script>
 </head>
 <body>
 <main>
@@ -41,6 +41,10 @@
 <input type="password" id="pw2" placeholder="Repeat it" autocomplete="new-password">
 <button type="button" class="ghost" id="genPw">Generate 8 random words</button>
 <button type="button" class="ghost" id="togglePw">Show</button>
+<label for="sealCode">SEAL CODE, from your paper backup. It proves to your daemon that you made this envelope. Type it only here, never into chat:</label>
+<input type="text" id="sealCode" autocomplete="off" spellcheck="false" placeholder="SEAL-XXXX-XXXX-XXXX-XXXX">
+<p class="note">No code on your paper? Show the backup again (<code>sudo spellbook export</code> in your own terminal, or the backup page): it is printed under the words.</p>
+<label class="inline"><input type="checkbox" id="noCode"> My daemon is an older version whose backup shows no code. Newer daemons refuse an envelope without one.</label>
 </div>
 <div id="unlockBox" hidden>
 <input type="password" id="pwU" placeholder="Your seal password" autocomplete="current-password">

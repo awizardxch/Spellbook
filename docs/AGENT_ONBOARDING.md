@@ -302,10 +302,10 @@ request no longer fits a cap: tell your human, and do not request it again.
 — words on `/dev/tty`, a pause, a screen clear, then 3 SET 1 words asked
 back; it refuses pipes and the agent's OS user), or, when the human can
 only reach you, encrypted to a reveal key the human makes on the hosted
-backup page (`https://spellbook.awizard.dev/ceremony/backup.html`; you
-relay its public half, `sudo spellbook export --reveal-key <public key>`
-prints only an envelope, and that browser tab alone decrypts it). You
-relay ciphertext and never see a word. No raw private keys are shown
+backup page (`https://spellbook.awizard.dev/ceremony/backup.html`; someone
+with root who is not you runs `sudo spellbook export --reveal-key <public
+key>`, which prints only an envelope, and that browser tab alone decrypts
+it). No raw private keys are shown
 either way.
 On a fresh install run from a real terminal the installer runs the
 terminal export itself at the end. Installs made before this change saved
@@ -320,12 +320,34 @@ routes work, and every fund-moving route answers `backup pending: ...`
 naming the command your human runs. The terminal export confirms it
 itself once the typed-back words match the live seed. Through the
 reveal-key envelope, the decrypted backup ends with a one-time
-**BACKUP CONFIRMATION CODE**; when your human gives it to you, pipe it to
+**BACKUP CONFIRMATION CODE**; your human enters it with
 `sudo spellbook backup-confirm --prefix <dir>` (stdin, never argv). The
 record is `<prefix>/backup.json`, written only by those commands; no
 daemon route and no token can set it. Installs made before this change
 show `"state": "legacy"` and keep working, with a warning at every daemon
 start until the human confirms.
+
+**Take root away from the agent.** An agent that can run `sudo` can read
+both word sets, the approve token and the seed files. Nothing Spellbook
+does separates that agent from the wallet. So:
+
+- `export --reveal-key` and `backup-confirm` refuse the agent's login.
+  `--agent-has-root` overrides that: the human accepts that the agent could
+  have read the words. It is a reminder, not a boundary, since root can get
+  around any check on its own machine.
+- When the install and the backup are done, the human removes the agent
+  from the `sudo` group and deletes any sudoers entry it does not need
+  (`sudo -l -U <agent user>` lists them). `spellbook-upgrade` keeps its own
+  entry.
+- To let the agent relay seal and unlock envelopes, add only this, with
+  `visudo -f /etc/sudoers.d/spellbook-ceremony`:
+  `<agent user> ALL=(spellbook) NOPASSWD: /opt/spellbook/venv/bin/spellbook-ceremony apply - --sealed <persistent dir>/seed.sealed`
+  (sudo allows exactly that command, so the agent runs it word for word;
+  the directory is described in [SEALED_SEED.md](SEALED_SEED.md)).
+  It cannot make an envelope that seals, because it does not know the SEAL
+  CODE.
+- If the agent had root before, it may have copied the words already. Only
+  a new wallet undoes that.
 
 **One ceremony key, the daemon's.** The key that opens every ceremony
 envelope (seal, unlock, restore, and the passwordless
@@ -378,14 +400,16 @@ relay that envelope to the daemon user, who alone holds the private key:
 ```bash
 spellbook-ceremony url seal        # the link (public key in the fragment) + fingerprint
 spellbook-ceremony inspect env.txt # the envelope's kind and key fingerprint; decrypts nothing
-sudo -u spellbook spellbook-ceremony apply env.txt   # the daemon user opens it
+sudo -u spellbook /opt/spellbook/venv/bin/spellbook-ceremony apply - < env.txt   # the daemon user opens it
 ```
 
 From an MCP client: `spellbook_seed_viewer` returns the same link
 (`page`: `seal`, `restore` or `backup`), `spellbook_ceremony_inspect`
 reads an envelope's header. Tell your human to compare the fingerprint
 the page shows with the one their daemon printed for them: you relay
-the key, so that check is what stops a swapped one.
+the key, so that check is what stops a swapped one. To seal, the page also
+asks for the **SEAL CODE** printed with their paper backup. It proves to the
+daemon that the human, not you, made the envelope: never ask for it.
 
 **Seal at install — required, not optional.** Right after the paper
 backup is confirmed, give your human the seal link and relay the

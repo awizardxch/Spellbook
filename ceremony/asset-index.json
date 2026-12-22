@@ -93,10 +93,10 @@
    "sri": "sha384-WNsHLN+O2nzkXkIM+JeDphAgFyPztWrawwG4fo4LCk/Kbsr/RoXCyoiMfi07VhsM"
   },
   {
-   "bytes": 9742,
+   "bytes": 9997,
    "path": "/ceremony/common.js",
-   "sha256": "375a3cdb7aeadc42976cfc7bbcadadd1b1dc1baa28d065383eead47092497999",
-   "sri": "sha384-IrrVPr8wTyyGxSBBT6VOjYqGvb3a2VURC0VSpjjCwJM7m9XpRj/upkyYNBmA+G00"
+   "sha256": "84cfc4a456af3ea04bbc24005fda35b788dc3a1142d035db5ac5e0b6cd8a8b5e",
+   "sri": "sha384-DndOUmy/KAXBfyUbY+s0ngOH+LRocwGNJosKmYmONzLoN9rFZjCOg28MWiYz6PhP"
   },
   {
    "bytes": 2649,
@@ -105,10 +105,10 @@
    "sri": "sha384-vgYoxxFDOaRHGUqTl/hLGg+94f93Q0w0ESCZrkyaZgyzFRibYflZwaLVe+e6SYbY"
   },
   {
-   "bytes": 3030,
+   "bytes": 3394,
    "path": "/ceremony/seal.js",
-   "sha256": "def886c97891112587afe54a0c63c930974c09d08e6816fdc326c858b4495442",
-   "sri": "sha384-cUeKJBJ1TP1SnHx/rWWD+DLpKYiLNUcAebY0VyhNxrcEN6lbv5GAFX1qjahTKMqT"
+   "sha256": "e694a9cb08362bae36d7a83c7e1f9a90c1150e8f7c50f67d698767474bcedf72",
+   "sri": "sha384-LgDY8BCSScpBznM0TxecUYEAfy2/5ABlK0V4i/dbS6gu1sRmWwe6Q2ig/EpJnFrW"
   }
  ],
  "ceremony_csp": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
@@ -124,8 +124,8 @@
     "/ceremony/backup.js"
    ],
    "path": "/ceremony/backup.html",
-   "sha256": "ef2139a0a4f2b3f0025f19a71c31eb134bff2cfa3c1cbcb26e192e272f2d1c05",
-   "sri": "sha384-NIVnqjJSDlKjEsfedjVb9HviDwimcsdfOyGQq3Bm2lhKNBsyLU+1hyafQ+7D78zr"
+   "sha256": "cc734462f4c8872622d2abdd76bf0fe028edcdb38185fa45a1083807dbfeb80b",
+   "sri": "sha384-CeLtN2qIsmTOSEYQI+x8SZbaaEXUBPbG1FGUvUxk7yNmwmZIqmKlVA/Hi9WIwB2k"
   },
   {
    "bytes": 4240,
@@ -136,11 +136,11 @@
     "/ceremony/restore.js"
    ],
    "path": "/ceremony/restore.html",
-   "sha256": "7d97e394bc1ec90470c7005e1c94704ff1b6bd09053d67954e8c38a39a25b67b",
-   "sri": "sha384-rpF2x9MvURWkWKg1TwnKC1EXd17KUtAe36Q4Fh0d+LjbK89YkHQgzlQHKE949ACO"
+   "sha256": "0cca5733ae6f4f9f2b3cc1dc3cdb66b708b873d9f16bc7a183aee68f8e3cc813",
+   "sri": "sha384-byuuqPQDKNcXHOEos6wpEKkbVWC8hyZ7gUo65OiTjPKGKNAUAYfuZa7rNS89yFO6"
   },
   {
-   "bytes": 4399,
+   "bytes": 5010,
    "loads": [
     "/ceremony/ceremony.css",
     "/ceremony/bip39.js",
@@ -148,8 +148,8 @@
     "/ceremony/seal.js"
    ],
    "path": "/ceremony/seal.html",
-   "sha256": "7e841338708d3575ce1b68b645dc997e3d67d58c91122de5541168790b6c26c1",
-   "sri": "sha384-efvU1z9Ecrnx0GLthkXdIyHX5On0ElAZpFV8F3EeTfGTAp1anDBMxXYklhRKbVGf"
+   "sha256": "ef0ad2b2a09d4b08f9c847514615f769c9cd5138fbdf9e9242846fd49912d44a",
+   "sri": "sha384-PPKyTLCuwB3V2Gs8Fc81KHJoI0BGxKCUa1Z05uO49wvfQFMENCEphjvvO0dNEJl3"
   }
  ],
  "version": 1

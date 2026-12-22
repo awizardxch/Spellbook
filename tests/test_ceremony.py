@@ -12,7 +12,7 @@ import re
 import pytest
 from Crypto.PublicKey import RSA
 
-from spellbook import asset_index, ceremony, sealed, seed
+from spellbook import asset_index, ceremony, custody, sealed, seed
 
 ROOT = asset_index.repo_root()
 TEST_SEED_HEX = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
@@ -110,8 +110,9 @@ def test_apply_seals_and_unlocks_without_the_agent(wallet, keypair):
     with pytest.raises(ceremony.CeremonyError, match="refused"):
         ceremony.apply_password(weak, priv, n=2 ** 10)
     pw = "ab12AB!@cd34CD-seal"
-    r = ceremony.apply_password(
-        ceremony.seal_envelope("seal", {"password": pw}, der), priv, n=2 ** 10)
+    code = custody.seal_code(bytes.fromhex(TEST_SEED_HEX))
+    r = ceremony.apply_password(ceremony.seal_envelope(
+        "seal", {"password": pw, "code": code}, der), priv, n=2 ** 10)
     assert r["op"] == "seal" and sealed.status()["state"] == "unlocked"
     os.remove(wallet / "seed.key")
     assert sealed.status()["state"] == "locked"

@@ -55,17 +55,21 @@ block at the end. It is a protocol, not a suggestion:
   the words. Your human runs `sudo spellbook export` on their own
   terminal, or, when they can only reach you, opens
   `https://spellbook.awizard.dev/ceremony/backup.html`, makes a reveal key
-  (step 1) and pastes you its PUBLIC half; you run
-  `sudo spellbook export --reveal-key <public key>` and paste back the
+  (step 1) and pastes you its PUBLIC half; someone with root who is not
+  you runs `sudo spellbook export --reveal-key <public key>` and sends the
   envelope it prints; they decrypt it on the page (step 2) and write the
   words on paper. The page then shows a BACKUP CONFIRMATION CODE; pipe it
   to `sudo spellbook backup-confirm` (stdin, never argv). Until then the
-  wallet refuses to move funds.
+  wallet refuses to move funds. Both commands refuse your login: with root
+  you could read the words. If your human has no other access, tell them
+  that, and add `--agent-has-root` only if they accept it.
+- **Your sudo goes away.** After the backup, your human removes your root
+  access ([AGENT_ONBOARDING.md §6](AGENT_ONBOARDING.md), "Take root away").
 - **Then seal the seed (required).** Run `spellbook-ceremony url seal`
   (or the `spellbook_seed_viewer` tool) and give your human the hosted
   link. They check the Spellbook daemon key fingerprint against the one
-  the installer logged, set the seal password in their own browser and
-  paste you an envelope; save it to a file and have the daemon user open
+  the installer logged, type the SEAL CODE from their paper backup (never
+  ask for it), set the seal password in their own browser and paste you an envelope; save it to a file and have the daemon user open
   it: `sudo -u spellbook spellbook-ceremony apply <file>`. You never see
   the password. Do not call the install done with the seed unsealed.
 

@@ -264,18 +264,86 @@ def _open(doc: dict, password: str) -> tuple[bytes, bytes | None, str | None]:
 
 # ---------------------------------------------------------------- files
 
-def _write_private(path: str, text: str) -> None:
-    """Create `path` 0600 with no loose-permission window; never overwrite."""
+def _daemon_ids(config_dir: str | None) -> tuple[int, int]:
+    """(uid, gid) of the daemon user: whoever owns the config dir."""
+    try:
+        st = os.stat(locate(config_dir)["config_dir"])
+    except FileNotFoundError:
+        return 0, 0
+    return st.st_uid, st.st_gid
+
+
+def _check_dir(st, path: str, owner: tuple[int, int]) -> None:
+    """Root only writes where nobody but root and the daemon can swap files
+    or links under it."""
+    if st.st_uid not in (0, owner[0]) or st.st_mode & 0o002 or (
+            st.st_mode & 0o020 and st.st_gid not in (0, owner[1])):
+        raise SealError(
+            f"refusing to write in {path} as root: another OS user can change "
+            "it. Use a directory owned by root or the daemon user, e.g. "
+            "`sudo install -d -o spellbook -g spellbook -m 700 <dir>`, and "
+            "name the file in it with --sealed")
+
+
+def _open_parent(path: str, owner: tuple[int, int]) -> int:
+    """A descriptor for the directory `path` goes in, made if missing. Every
+    write then goes through it, so a swapped directory or link is not
+    followed."""
     parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    # Running as root for a system install: hand the file to whoever owns
-    # the directory (the daemon user), or the daemon cannot read it.
-    if os.geteuid() == 0:
-        st = os.stat(parent)
-        os.chown(path, st.st_uid, st.st_gid)
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    if os.geteuid() != 0:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        return os.open(parent, flags)
+    have = parent
+    while not os.path.lexists(have):
+        have = os.path.dirname(have)
+    if have != parent:
+        _check_dir(os.stat(have), have, owner)
+        os.makedirs(parent, mode=0o700)
+    try:
+        fd = os.open(parent, flags | os.O_NOFOLLOW)
+    except OSError:
+        raise SealError(f"{parent} is not a directory (a link is refused)")
+    try:
+        _check_dir(os.fstat(fd), parent, owner)
+        if have != parent:
+            os.fchown(fd, *owner)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _write_private(path: str, text: str, *,
+                   owner: tuple[int, int] = (0, 0),
+                   replace: bool = False) -> None:
+    """Create `path` 0600 with no loose-permission window. Never overwrites
+    unless `replace`, which renames a finished file over it. As root, the
+    file is handed to `owner` (the daemon user), never to whoever owns the
+    directory."""
+    dir_fd = _open_parent(path, owner)
+    name = os.path.basename(path)
+    tmp = f"{name}.tmp-{secrets.token_hex(4)}" if replace else name
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+                if os.geteuid() == 0:
+                    os.fchown(f.fileno(), *owner)
+            if replace:
+                os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 def read_sealed(path: str | None = None) -> dict:
@@ -290,13 +358,13 @@ def read_sealed(path: str | None = None) -> dict:
 
 
 def write_sealed(doc: dict, path: str | None = None, *,
-                 replace: bool = False) -> str:
+                 replace: bool = False,
+                 owner: tuple[int, int] = (0, 0)) -> str:
     p = sealed_path(path)
     if os.path.exists(p) and not replace:
         raise SealError(f"{p} already exists (use --replace to re-seal)")
-    tmp = f"{p}.tmp-{secrets.token_hex(4)}"
-    _write_private(tmp, json.dumps(doc, indent=1) + "\n")
-    os.replace(tmp, p)
+    _write_private(p, json.dumps(doc, indent=1) + "\n", owner=owner,
+                   replace=True)
     return p
 
 
@@ -335,7 +403,7 @@ def seal(password: str, *, config_dir: str | None = None,
     with open(loc["seed_path"]) as f:
         role = seedrole.seed_file_role(header_lines(f.read()))
     doc = seal_bytes(seed, std, password, n=n, seed_role=role)
-    write_sealed(doc, p, replace=replace)
+    write_sealed(doc, p, replace=replace, owner=_daemon_ids(config_dir))
     return {"sealed_path": p, "fingerprint": doc["fingerprint"],
             "has_std_seed": doc["has_std_seed"]}
 
@@ -372,8 +440,10 @@ def unlock(password: str, *, config_dir: str | None = None,
                     "overwrite a live wallet")
         else:
             todo.append((p, hex_value))
+    owner = _daemon_ids(config_dir)
     for p, hex_value in todo:
-        _write_private(p, (header if p == loc["seed_path"] else "") + hex_value)
+        _write_private(p, (header if p == loc["seed_path"] else "") + hex_value,
+                       owner=owner)
     return {"written": [p for p, _ in todo],
             "already_present": len(todo) == 0,
             "fingerprint": doc["fingerprint"]}
@@ -445,7 +515,9 @@ STATE_HINT = {
     "unsealed": "seed present but NOT sealed: a VM wipe now needs the paper "
                 "backup. Give your human the hosted seal page link "
                 "(`spellbook-ceremony url seal`) and relay the envelope they "
-                "return to the daemon user (`spellbook-ceremony apply`).",
+                "return to the daemon user (`spellbook-ceremony apply`). The "
+                "page asks them for the SEAL CODE on their paper backup: "
+                "never ask for it in chat.",
     "mismatch": "seed on disk differs from the seal — do not unlock over it; "
                 "tell your human (re-seal only if the disk seed is the right one)",
     "empty": "no seed and no seal: fresh install, or restore from the paper "

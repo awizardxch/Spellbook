@@ -741,6 +741,11 @@ def main(argv=None):
         help="confirm the paper backup with the one-time code from the "
              "encrypted backup (read from stdin); root or the daemon user")
     bc.add_argument("--prefix", default="/opt/spellbook")
+    for p in (ex, bc):
+        p.add_argument("--agent-has-root", action="store_true",
+                       help="allow this from the agent's login: you accept "
+                            "that the agent can read the recovery words "
+                            "(docs/AGENT_ONBOARDING.md, section 6)")
 
     ck = sub.add_parser(
         "ceremony-key",
@@ -1198,7 +1203,8 @@ def main(argv=None):
         if reveal == "-":
             reveal = sys.stdin.read()
         raise SystemExit(run_export(a.prefix, reveal_key=reveal,
-                                    verify=not a.no_verify))
+                                    verify=not a.no_verify,
+                                    agent_has_root=a.agent_has_root))
     if a.cmd == "backup-confirm":
         from spellbook.export import run_backup_confirm
         if sys.stdin.isatty():
@@ -1206,7 +1212,8 @@ def main(argv=None):
             code = getpass.getpass("Backup confirmation code: ")
         else:
             code = sys.stdin.readline()
-        raise SystemExit(run_backup_confirm(a.prefix, code))
+        raise SystemExit(run_backup_confirm(
+            a.prefix, code, agent_has_root=a.agent_has_root))
     if a.cmd in ("ceremony-key", "ceremony-adopt"):
         from spellbook import custody
         try:

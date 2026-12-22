@@ -1178,7 +1178,9 @@ else
   log "    sudo ${VENV}/bin/spellbook export --prefix ${PREFIX}"
   log "  hosted backup page (human reaches only the agent): the human opens"
   log "  https://spellbook.awizard.dev/ceremony/backup.html, which makes a"
-  log "  reveal key; the agent relays its PUBLIC half and the envelope only:"
+  log "  reveal key. Someone with root who is NOT the agent then runs (both"
+  log "  refuse the agent's login unless --agent-has-root is added, which"
+  log "  accepts that the agent could read the words):"
   log "    sudo ${VENV}/bin/spellbook export --prefix ${PREFIX} --reveal-key <public key>"
   log "  then, with the one-time code inside that backup (stdin, never argv):"
   log "    sudo ${VENV}/bin/spellbook backup-confirm --prefix ${PREFIX}"
@@ -1192,7 +1194,8 @@ human can unlock after a wipe. The human types the password on the hosted
 seal page, in their own browser; the link (public key only) comes from:
     ${VENV}/bin/spellbook-ceremony url seal
 and the daemon user opens the envelope the page prints:
-    sudo -u ${SPELLBOOK_USER} ${VENV}/bin/spellbook-ceremony apply <envelope file>
+    sudo -u ${SPELLBOOK_USER} ${VENV}/bin/spellbook-ceremony apply - < <envelope file>
+The page asks for the SEAL CODE printed with the paper backup.
 (A human at this machine may instead run the local viewer as the daemon
 user; it refuses the agent's OS user:
     sudo -u ${SPELLBOOK_USER} ${VENV}/bin/spellbook-seed --config-dir ${PREFIX} --sealed <persistent path> serve)
@@ -1235,6 +1238,10 @@ HUMAN'S (deliver out-of-band NOW, then never touch again):
        sudo ${VENV}/bin/spellbook export --prefix ${PREFIX} --reveal-key <public key>
      and paste back the envelope it prints; they decrypt it on the page
      (step 2) and write the words down, offline, two copies in two places.
+     Both commands refuse your login. You ran this install as root, so you
+     COULD read the words: tell your human that plainly, and add
+     --agent-has-root only if they accept it. Afterwards they remove your
+     sudo (docs/AGENT_ONBOARDING.md, section 6, "Take root away").
      The decrypted backup ends with a BACKUP CONFIRMATION CODE; when they
      give it to you, pipe it (never argv) to
        sudo ${VENV}/bin/spellbook backup-confirm --prefix ${PREFIX}
@@ -1244,9 +1251,10 @@ HUMAN'S (deliver out-of-band NOW, then never touch again):
        ${VENV}/bin/spellbook-ceremony url seal
      (public key only; or the spellbook_seed_viewer tool). They set the
      password in their own browser after checking the Spellbook daemon key
-     fingerprint against the one this installer logged, and paste you an
+     fingerprint against the one this installer logged, and entering the
+     SEAL CODE from their paper backup (never ask for it), and paste you an
      envelope. Save it to a file; the daemon user opens it:
-       sudo -u ${SPELLBOOK_USER} ${VENV}/bin/spellbook-ceremony apply <file>
+       sudo -u ${SPELLBOOK_USER} ${VENV}/bin/spellbook-ceremony apply - < <file>
      You never see the password and cannot open the envelope.
 
 VERIFY BEFORE YOU FINISH:

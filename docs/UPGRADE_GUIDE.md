@@ -61,6 +61,7 @@ sudo -u spellbook spellbook-ceremony apply envelope.txt  # after the page prints
 ```
 
 The human opens the link, checks the Spellbook daemon key fingerprint, and
+enters the SEAL CODE printed with the paper backup, and
 chooses a password that passes the page's strength check. Keep that password in a password manager.
 `spellbook-seed status` should now report `unlocked`.
 

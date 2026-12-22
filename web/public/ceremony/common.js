@@ -163,6 +163,12 @@
     return null;
   }
 
+  /* The paper backup's SEAL- code without spaces and dashes, or null. */
+  function normSealCode(s) {
+    var c = (s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+    return /^SEAL[A-Z0-9]{16}$/.test(c) ? c : null;
+  }
+
   function generateWords(count) {
     /* 2^32 is a multiple of 2048, so the modulo is unbiased. */
     var r = new Uint32Array(count), out = [];
@@ -223,6 +229,7 @@
     sealEnvelope: sealEnvelope, sealEnc2: sealEnc2,
     mnemonicEntropy: mnemonicEntropy, mnemonicToSeedHex: mnemonicToSeedHex,
     passwordProblem: passwordProblem, generateWords: generateWords,
+    normSealCode: normSealCode,
     copy: copy, selectAll: selectAll, keyPanel: keyPanel
   };
 })(window);
